@@ -206,4 +206,33 @@ fun DiskSpriteAndroidConsole() {
         ) {
             Text(
                 if (isScanning) "[ SCANNING VOLUME... ]" else "[ SCAN SPACE HOGS ]",
-                fontFamily = FontFamily
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        val maxHog = hogs.firstOrNull()?.sizeBytes?.coerceAtLeast(1L) ?: 1L
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(panel)
+                .border(1.dp, dim)
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items(hogs) { hog ->
+                val bars = ((hog.sizeBytes.toDouble() / maxHog) * 10).toInt().coerceIn(1, 10)
+                val gauge = "█".repeat(bars) + "░".repeat(10 - bars)
+                Text(
+                    text = "${formatBytes(hog.sizeBytes)} [$gauge] ${hog.name}",
+                    color = phosphor,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
+                )
+            }
+        }
+    }
+}
