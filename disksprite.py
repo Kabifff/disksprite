@@ -1,4 +1,5 @@
 import ctypes
+from folder_move import transfer
 import hashlib
 import json
 import os
@@ -159,7 +160,9 @@ class DiskSpriteApp(tk.Tk):
         return []
 
     def _save_warp_db(self):
-        WARP_DB.write_text(json.dumps(self.warp_records, indent=2), encoding="utf-8")
+        temp = WARP_DB.with_suffix(".tmp")
+        temp.write_text(json.dumps(self.warp_records, indent=2), encoding="utf-8")
+        temp.replace(WARP_DB)
 
     # ---------- UI Construction ----------
     def _build_ui(self):
@@ -404,21 +407,40 @@ class DiskSpriteApp(tk.Tk):
             return
         self.warp_log.insert("end", f">> WARPING {src} -> {target}\n")
 
-        def worker():
-            res = subprocess.run(["robocopy", str(src), str(target), "/E", "/COPYALL", "/R:1", "/W:1"], capture_output=True, text=True)
-            if res.returncode >= 8:
-                self.warp_log.insert("end", f"!! ROBOCOPY FAILED (CODE {res.returncode})\n")
-                return
-            shutil.rmtree(src)
-            mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(src), str(target)], capture_output=True, text=True)
-            if mk.returncode == 0:
-                self.warp_records.append({"source": str(src), "target": str(target)})
+        self._move_folder(src, target)
+
+    def _move_folder(self, src, target, record=None):
+        journal = WARP_DB.with_suffix(".pending.json")
+        if journal.exists():
+            messagebox.showerror("Recovery needed", f"Check the interrupted move in {journal.resolve()} before moving more folders.")
+            return
+        if not messagebox.askokcancel("Move folder", "Close programs using these files. A rollback copy will remain until you verify the new folder and remove the copy yourself."):
+            return
+
+        def finish(backup):
+            try:
+                if record is None:
+                    self.warp_records.append({"source": str(src), "target": str(target)})
+                else:
+                    self.warp_records.remove(record)
                 self._save_warp_db()
-                self.warp_log.insert("end", f">> JUNCTION CREATED: {src} ==> {target}\n")
+                journal.unlink()
                 self.refresh_unwarp_list()
-                self.beep(1100, 60)
-            else:
-                self.warp_log.insert("end", f"!! MKLINK FAILED: {mk.stderr}\n")
+            except Exception as exc:
+                messagebox.showerror("Recovery needed", f"{exc}. See {journal.resolve()}")
+                return
+            text = f"Move complete. Rollback copy retained at {backup}"
+            self.status_var.set(text)
+            self.warp_log.insert("end", text + "\n")
+            messagebox.showinfo("Move complete", text)
+
+        def worker():
+            try:
+                backup = transfer(src, target, journal, undo=record is not None)
+            except Exception as exc:
+                self.after(0, messagebox.showerror, "Move stopped", str(exc))
+                return
+            self.after(0, finish, backup)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -522,18 +544,7 @@ class DiskSpriteApp(tk.Tk):
             self.status_var.set(f"[DRY RUN] WOULD UNWARP: {tgt} -> {src}")
             return
 
-        def worker():
-            subprocess.run(["cmd", "/c", "rmdir", str(src)], capture_output=True)
-            res = subprocess.run(["robocopy", str(tgt), str(src), "/E", "/COPYALL", "/R:1", "/W:1"], capture_output=True)
-            if res.returncode < 8:
-                shutil.rmtree(tgt, ignore_errors=True)
-                self.warp_records.pop(idx)
-                self._save_warp_db()
-                self.refresh_unwarp_list()
-                self.status_var.set(f"UNWARPED: {src}")
-                self.beep(1100, 60)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._move_folder(src, tgt, rec)
 
     # ---------- Tab 6: DUPLICATE FILE HUNTER ----------
     def _build_dupes_tab(self):
