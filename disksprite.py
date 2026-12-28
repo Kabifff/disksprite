@@ -1,968 +1,696 @@
 import ctypes
+import hashlib
 import json
 import os
 import shutil
-import stat
-import string
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+WARP_DB = Path("warped_folders.json")
+
+THEMES = {
+    "PIP-GREEN (FO3/4)": {
+        "bg": "#0a120a",
+        "panel": "#101f10",
+        "fg": "#39ff14",
+        "dim": "#1f7a1f",
+        "scan": "#0d1a0d",
+        "sweep": "#1a3d1a",
+        "accent": "#80ff66",
+        "warn": "#ffcc00",
+        "border": "#2ea02e",
+    },
+    "MOJAVE AMBER (FNV)": {
+        "bg": "#140e05",
+        "panel": "#211608",
+        "fg": "#ffb642",
+        "dim": "#8c5d19",
+        "scan": "#1a1106",
+        "sweep": "#3b250a",
+        "accent": "#ffd27f",
+        "warn": "#ff5533",
+        "border": "#cc8422",
+    },
+    "VAULT-TEC (BLUE/GOLD)": {
+        "bg": "#081426",
+        "panel": "#0f2342",
+        "fg": "#ffd43b",
+        "dim": "#3b82f6",
+        "scan": "#0b1b33",
+        "sweep": "#193b6b",
+        "accent": "#60a5fa",
+        "warn": "#ff6b6b",
+        "border": "#eab308",
+    },
+}
 
 
-# ---------------- RETRO-FUTURISTIC PALETTE ----------------
-BG_DARK = "#0B0E1A"       # Deep space background
-BG_PANEL = "#14192D"      # Console panel surface
-BG_INPUT = "#0E1222"      # Terminal / entry well
-FG_TEXT = "#E6ECFF"       # Crisp ice-white text
-FG_MUTED = "#8A95B8"      # Secondary label text
-
-NEON_CYAN = "#00F0FF"     # Primary accent
-NEON_PINK = "#FF2A85"     # Action / highlight accent
-NEON_AMBER = "#FFB800"    # Warning / retro gold
-NEON_MINT = "#00FF9D"     # Success / healthy drive
-BORDER_GLOW = "#2B355C"   # Subtle panel border
-
-FONT_UI = ("Consolas", 10)
-FONT_BOLD = ("Consolas", 10, "bold")
-FONT_TITLE = ("Consolas", 16, "bold")
-FONT_MONO = ("Consolas", 9)
-
-WARP_DB_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "DiskSprite")
-WARP_DB_PATH = os.path.join(WARP_DB_DIR, "warped_folders.json")
+def resource_path(filename: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / filename
 
 
-def is_admin():
+def is_admin() -> bool:
     try:
-        return ctypes.windll.shell32.IsUserAnAdmin()
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
 
 
-def elevate_if_needed():
-    if not is_admin():
-        params = f'"{os.path.abspath(__file__)}"'
-        ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", sys.executable, params, None, 1
-        )
-        sys.exit(0)
-
-
-def format_size(num_bytes):
+def format_bytes(num: int) -> str:
+    val = float(num)
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if num_bytes < 1024:
-            return f"{num_bytes:.2f} {unit}"
-        num_bytes /= 1024
-    return f"{num_bytes:.2f} PB"
+        if abs(val) < 1024.0:
+            return f"{val:6.1f} {unit}"
+        val /= 1024.0
+    return f"{val:6.1f} PB"
 
 
-def get_available_drives():
-    drives = []
-    for letter in string.ascii_uppercase:
-        path = f"{letter}:\\"
-        if os.path.exists(path):
-            drives.append(path)
-    return drives
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(chunk_size):
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def is_reparse_point_path(path):
-    """Return True if path is a Windows symlink or NTFS junction."""
-    try:
-        st = os.lstat(path)
-        return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-    except OSError:
-        return False
+class DiskSpriteApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("DISKSPRITE // ROBCO STORAGE CONSOLE v1.1.0")
+        self.geometry("1040x740")
+        self.minsize(900, 620)
 
+        ico = resource_path("disksprite.ico")
+        if ico.exists():
+            try:
+                self.iconbitmap(default=str(ico))
+            except Exception:
+                pass
 
-def is_reparse_point(entry):
-    """Detect Windows symlinks and NTFS junctions from a DirEntry."""
-    try:
-        if entry.is_symlink():
-            return True
-        st = entry.stat(follow_symlinks=False)
-        return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-    except OSError:
-        return True
+        self.current_theme = tk.StringVar(value="PIP-GREEN (FO3/4)")
+        self.scanlines_on = tk.BooleanVar(value=True)
+        self.dry_run = tk.BooleanVar(value=False)
+        self.audio_on = tk.BooleanVar(value=True)
+        self.sweep_y = 0
 
+        self.style = ttk.Style(self)
+        self.style.theme_use("clam")
 
-def load_warp_db():
-    if not os.path.isfile(WARP_DB_PATH):
-        return []
-    try:
-        with open(WARP_DB_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except Exception:
-        return []
+        self.warp_records = self._load_warp_db()
+        self.dupe_paths = []
+        self._build_ui()
+        self.apply_theme()
+        self._animate_crt()
 
+    # ---------- Helpers ----------
+    def beep(self, freq: int = 880, dur: int = 35):
+        if self.audio_on.get() and winsound:
+            threading.Thread(target=lambda: self._safe_beep(freq, dur), daemon=True).start()
 
-def save_warp_db(entries):
-    os.makedirs(WARP_DB_DIR, exist_ok=True)
-    with open(WARP_DB_PATH, "w", encoding="utf-8") as f:
-        json.dump(entries, f, indent=2)
+    @staticmethod
+    def _safe_beep(freq: int, dur: int):
+        try:
+            winsound.Beep(freq, dur)
+        except Exception:
+            pass
 
-
-class DiskSpriteApp:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("DiskSprite // Retro-Futuristic Drive Console")
-        self.root.geometry("900x670")
-        self.root.minsize(780, 560)
-        self.root.configure(bg=BG_DARK)
-
-        self.found_files = []
-        self.used_pct = 0.0
-
-        self.setup_styles()
-        self.build_ui()
-        self.refresh_drives()
-        self.refresh_warp_list()
-
-    def setup_styles(self):
-        style = ttk.Style()
-        style.theme_use("clam")
-
-        style.configure(".", background=BG_DARK, foreground=FG_TEXT, font=FONT_UI)
-        style.configure("TFrame", background=BG_DARK)
-        style.configure("Panel.TFrame", background=BG_PANEL)
-        style.configure("TLabel", background=BG_DARK, foreground=FG_TEXT, font=FONT_UI)
-        style.configure("Panel.TLabel", background=BG_PANEL, foreground=FG_TEXT, font=FONT_UI)
-        style.configure("Muted.TLabel", background=BG_PANEL, foreground=FG_MUTED, font=FONT_MONO)
-
-        for name, color in (("Cyan", NEON_CYAN), ("Pink", NEON_PINK), ("Mint", NEON_MINT)):
-            style.configure(
-                f"{name}.TButton",
-                background=BG_PANEL,
-                foreground=color,
-                bordercolor=color,
-                lightcolor=color,
-                darkcolor=color,
-                borderwidth=1,
-                padding=(12, 6),
-                font=FONT_BOLD,
-            )
-            style.map(
-                f"{name}.TButton",
-                background=[("active", color), ("disabled", "#1A1F33")],
-                foreground=[("active", BG_DARK), ("disabled", "#4A5270")],
-            )
-
-        style.configure(
-            "TCombobox",
-            fieldbackground=BG_INPUT,
-            background=BG_PANEL,
-            foreground=NEON_CYAN,
-            arrowcolor=NEON_CYAN,
-            bordercolor=NEON_CYAN,
-            lightcolor=BG_PANEL,
-            darkcolor=BG_PANEL,
-        )
-        style.map(
-            "TCombobox",
-            fieldbackground=[("readonly", BG_INPUT)],
-            foreground=[("readonly", NEON_CYAN)],
-            selectbackground=[("readonly", BG_INPUT)],
-            selectforeground=[("readonly", NEON_CYAN)],
-        )
-
-        style.configure(
-            "TEntry",
-            fieldbackground=BG_INPUT,
-            foreground=NEON_MINT,
-            insertcolor=NEON_CYAN,
-            bordercolor=BORDER_GLOW,
-        )
-
-        style.configure("TNotebook", background=BG_DARK, borderwidth=0, tabmargins=(0, 4, 0, 0))
-        style.configure(
-            "TNotebook.Tab",
-            background=BG_PANEL,
-            foreground=FG_MUTED,
-            padding=(12, 8),
-            font=FONT_BOLD,
-            borderwidth=0,
-        )
-        style.map(
-            "TNotebook.Tab",
-            background=[("selected", "#1E2642"), ("active", "#1A213B")],
-            foreground=[("selected", NEON_CYAN), ("active", FG_TEXT)],
-        )
-
-        style.configure(
-            "Treeview",
-            background=BG_INPUT,
-            fieldbackground=BG_INPUT,
-            foreground=FG_TEXT,
-            bordercolor=BORDER_GLOW,
-            rowheight=24,
-            font=FONT_MONO,
-        )
-        style.configure(
-            "Treeview.Heading",
-            background="#1D2440",
-            foreground=NEON_AMBER,
-            font=FONT_BOLD,
-            relief="flat",
-        )
-        style.map(
-            "Treeview",
-            background=[("selected", "#2A1B4E")],
-            foreground=[("selected", NEON_CYAN)],
-        )
-
-        style.configure(
-            "Vertical.TScrollbar",
-            background=BG_PANEL,
-            troughcolor=BG_INPUT,
-            bordercolor=BG_DARK,
-            arrowcolor=NEON_CYAN,
-        )
-
-    def build_ui(self):
-        # -------- RETRO-FUTURISTIC HEADER BANNER --------
-        header = tk.Canvas(self.root, height=68, bg=BG_DARK, highlightthickness=0)
-        header.pack(fill="x", padx=12, pady=(10, 4))
-
-        header.create_rectangle(0, 8, 12, 56, fill=NEON_PINK, outline="")
-        header.create_rectangle(18, 8, 24, 56, fill=NEON_AMBER, outline="")
-        header.create_rectangle(30, 8, 34, 56, fill=NEON_CYAN, outline="")
-
-        header.create_text(48, 22, anchor="w", text="DISKSPRITE", fill=NEON_CYAN, font=FONT_TITLE)
-        header.create_text(
-            48, 46, anchor="w",
-            text="RETRO-DRIVE CONSOLE // CLEANUP • WARP • OPTIMIZE • SPACE HOGS • UNWARP",
-            fill=NEON_AMBER, font=("Consolas", 9, "bold")
-        )
-        header.create_text(
-            870, 32, anchor="e", text="[ ADMIN LINK: ACTIVE ]",
-            fill=NEON_MINT, font=("Consolas", 9, "bold")
-        )
-
-        # -------- DRIVE SELECTOR & SEGMENTED METER --------
-        drive_panel = ttk.Frame(self.root, style="Panel.TFrame", padding=10)
-        drive_panel.pack(fill="x", padx=12, pady=(0, 10))
-
-        row = ttk.Frame(drive_panel, style="Panel.TFrame")
-        row.pack(fill="x")
-
-        ttk.Label(row, text="TARGET DRIVE:", style="Panel.TLabel", font=FONT_BOLD, foreground=NEON_AMBER).pack(side="left")
-        self.drive_var = tk.StringVar()
-        self.drive_combo = ttk.Combobox(
-            row, textvariable=self.drive_var, state="readonly", width=8, font=FONT_BOLD
-        )
-        self.drive_combo.pack(side="left", padx=8)
-        self.drive_combo.bind("<<ComboboxSelected>>", lambda e: self.update_drive_info())
-
-        ttk.Button(row, text="↻ REFRESH", style="Cyan.TButton", command=self.refresh_drives).pack(side="left")
-
-        self.space_label = ttk.Label(row, text="", style="Panel.TLabel", font=FONT_BOLD, foreground=NEON_MINT)
-        self.space_label.pack(side="right")
-
-        self.meter_canvas = tk.Canvas(
-            drive_panel, height=18, bg=BG_INPUT, highlightthickness=1, highlightbackground=BORDER_GLOW
-        )
-        self.meter_canvas.pack(fill="x", pady=(10, 0))
-        self.meter_canvas.bind("<Configure>", lambda e: self.draw_capacity_meter())
-
-        # -------- TABS --------
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-
-        self.build_cleanup_tab()
-        self.build_move_tab()
-        self.build_optimize_tab()
-        self.build_space_hogs_tab()
-        self.build_unwarp_tab()
-
-    def draw_capacity_meter(self):
-        c = self.meter_canvas
-        c.delete("all")
-        w = c.winfo_width()
-        h = c.winfo_height()
-        if w < 10:
+    def relaunch_as_admin(self):
+        if is_admin():
             return
+        self.beep(660, 60)
+        try:
+            params = " ".join(f'"{a}"' for a in sys.argv)
+            ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("ELEVATION FAILED", str(exc))
 
-        segments = 40
-        gap = 3
-        seg_w = (w - (segments + 1) * gap) / segments
-        filled = int(round((self.used_pct / 100.0) * segments))
+    def _export_text(self, content: str, prefix: str):
+        self.beep(1040, 40)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = filedialog.asksaveasfilename(
+            defaultextension=".txt",
+            initialfile=f"DiskSprite_{prefix}_{ts}.txt",
+            filetypes=[("Holotape Log (*.txt)", "*.txt"), ("All Files", "*.*")],
+        )
+        if path:
+            Path(path).write_text(content, encoding="utf-8")
+            self.status_var.set(f"HOLOTAPE EXPORTED: {path}")
 
-        for i in range(segments):
-            x0 = gap + i * (seg_w + gap)
-            x1 = x0 + seg_w
-            if i < filled:
-                if i < segments * 0.6:
-                    color = NEON_MINT
-                elif i < segments * 0.85:
-                    color = NEON_AMBER
-                else:
-                    color = NEON_PINK
+    def _load_warp_db(self) -> list:
+        if WARP_DB.exists():
+            try:
+                return json.loads(WARP_DB.read_text(encoding="utf-8"))
+            except Exception:
+                return []
+        return []
+
+    def _save_warp_db(self):
+        WARP_DB.write_text(json.dumps(self.warp_records, indent=2), encoding="utf-8")
+
+    # ---------- UI Construction ----------
+    def _build_ui(self):
+        self.crt_canvas = tk.Canvas(self, height=58, highlightthickness=2, bd=0)
+        self.crt_canvas.pack(fill="x", padx=10, pady=(10, 4))
+        self.crt_canvas.bind("<Configure>", lambda e: self._draw_crt_banner())
+
+        self.header = tk.Frame(self, bd=2, relief="ridge", padx=10, pady=5)
+        self.header.pack(fill="x", padx=10, pady=(0, 4))
+
+        if is_admin():
+            self.admin_widget = tk.Label(self.header, text="[ ADMIN: GRANTED ]", font=("Consolas", 10, "bold"))
+        else:
+            self.admin_widget = tk.Button(
+                self.header,
+                text="[ ADMIN: LIMITED — CLICK TO ELEVATE ]",
+                command=self.relaunch_as_admin,
+                font=("Consolas", 9, "bold"),
+                relief="ridge",
+                bd=2,
+                cursor="hand2",
+            )
+        self.admin_widget.pack(side="left")
+
+        right_hdr = tk.Frame(self.header)
+        right_hdr.pack(side="right")
+
+        self.dry_chk = tk.Checkbutton(right_hdr, text="DRY RUN", variable=self.dry_run, font=("Consolas", 9, "bold"))
+        self.dry_chk.pack(side="left", padx=(0, 10))
+
+        self.audio_chk = tk.Checkbutton(right_hdr, text="AUDIO", variable=self.audio_on, font=("Consolas", 9, "bold"))
+        self.audio_chk.pack(side="left", padx=(0, 10))
+
+        self.crt_chk = tk.Checkbutton(
+            right_hdr, text="CRT", variable=self.scanlines_on, command=self._draw_crt_banner, font=("Consolas", 9, "bold")
+        )
+        self.crt_chk.pack(side="left", padx=(0, 10))
+
+        self.theme_menu = ttk.Combobox(
+            right_hdr,
+            textvariable=self.current_theme,
+            values=list(THEMES.keys()),
+            state="readonly",
+            width=22,
+            font=("Consolas", 9, "bold"),
+        )
+        self.theme_menu.pack(side="left")
+        self.theme_menu.bind("<<ComboboxSelected>>", lambda e: self.apply_theme())
+
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=10, pady=6)
+
+        self.tab_clean = tk.Frame(self.nb)
+        self.tab_warp = tk.Frame(self.nb)
+        self.tab_opt = tk.Frame(self.nb)
+        self.tab_hogs = tk.Frame(self.nb)
+        self.tab_unwarp = tk.Frame(self.nb)
+        self.tab_dupes = tk.Frame(self.nb)
+        self.tab_health = tk.Frame(self.nb)
+
+        self.nb.add(self.tab_clean, text=" [1] CLEAN ")
+        self.nb.add(self.tab_warp, text=" [2] WARP ")
+        self.nb.add(self.tab_opt, text=" [3] OPTIMIZE ")
+        self.nb.add(self.tab_hogs, text=" [4] SPACE HOGS ")
+        self.nb.add(self.tab_unwarp, text=" [5] UNWARP ")
+        self.nb.add(self.tab_dupes, text=" [6] DUPLICATES ")
+        self.nb.add(self.tab_health, text=" [7] DRIVE CND ")
+
+        self._build_clean_tab()
+        self._build_warp_tab()
+        self._build_optimize_tab()
+        self._build_hogs_tab()
+        self._build_unwarp_tab()
+        self._build_dupes_tab()
+        self._build_health_tab()
+
+        self.status_var = tk.StringVar(value="READY // DISKSPRITE v1.1.0 ONLINE")
+        self.status_bar = tk.Label(
+            self, textvariable=self.status_var, anchor="w", font=("Consolas", 10), bd=2, relief="sunken", padx=10, pady=5
+        )
+        self.status_bar.pack(fill="x", padx=10, pady=(2, 10))
+
+    def _draw_crt_banner(self):
+        t = THEMES[self.current_theme.get()]
+        c = self.crt_canvas
+        w = max(c.winfo_width(), 900)
+        h = 58
+        c.delete("all")
+        c.configure(bg=t["panel"], highlightbackground=t["border"])
+        if self.scanlines_on.get():
+            c.create_rectangle(0, self.sweep_y, w, self.sweep_y + 10, fill=t["sweep"], outline="")
+            for y in range(0, h, 3):
+                c.create_line(0, y, w, y, fill=t["scan"])
+        c.create_text(
+            16, 20, anchor="w",
+            text=">> DISKSPRITE v1.1.0 // ROBCO INDUSTRIES UNIFIED STORAGE CONSOLE",
+            fill=t["accent"], font=("Consolas", 13, "bold"),
+        )
+        c.create_text(
+            16, 42, anchor="w",
+            text="OS: WINDOWS 11   |   MODULES: CLEAN • WARP • TRIM • HOGS • DUPES • CND   |   GPL-3.0",
+            fill=t["fg"], font=("Consolas", 9),
+        )
+
+    def _animate_crt(self):
+        if self.scanlines_on.get():
+            self.sweep_y = (self.sweep_y + 2) % 58
+            self._draw_crt_banner()
+        self.after(90, self._animate_crt)
+
+    def _make_btn(self, parent, text, command):
+        def wrapped():
+            self.beep(880, 28)
+            command()
+        return tk.Button(
+            parent, text=f"[ {text} ]", command=wrapped, font=("Consolas", 9, "bold"),
+            relief="ridge", bd=2, padx=8, pady=4, cursor="hand2",
+        )
+
+    def _pick_dir(self, entry):
+        path = filedialog.askdirectory()
+        if path:
+            entry.delete(0, "end")
+            entry.insert(0, path)
+
+    # ---------- Tab 1: CLEAN (Deep Cache Presets) ----------
+    def _build_clean_tab(self):
+        top = tk.Frame(self.tab_clean, padx=12, pady=8)
+        top.pack(fill="x")
+        tk.Label(top, text="DEEP CACHE & JUNK PRESETS", font=("Consolas", 11, "bold")).pack(side="left")
+        self._make_btn(top, "PURGE SELECTED", self.purge_junk).pack(side="right", padx=4)
+        self._make_btn(top, "SCAN PRESETS", self.scan_junk).pack(side="right", padx=4)
+
+        presets = tk.Frame(self.tab_clean, padx=12, pady=4)
+        presets.pack(fill="x")
+        self.chk_temp = tk.BooleanVar(value=True)
+        self.chk_recycle = tk.BooleanVar(value=False)
+        self.chk_winupd = tk.BooleanVar(value=False)
+        self.chk_shaders = tk.BooleanVar(value=False)
+        self.chk_dev = tk.BooleanVar(value=False)
+
+        for text, var in (
+            ("Temp Folders", self.chk_temp),
+            ("Recycle Bin", self.chk_recycle),
+            ("Win Update Cache", self.chk_winupd),
+            ("GPU Shader Cache", self.chk_shaders),
+            ("Dev/AI Caches (pip/Gradle/HF)", self.chk_dev),
+        ):
+            tk.Checkbutton(presets, text=text, variable=var, font=("Consolas", 9, "bold")).pack(side="left", padx=8)
+
+        self.clean_log = tk.Text(self.tab_clean, font=("Consolas", 10), bd=2, relief="sunken")
+        self.clean_log.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+        self.junk_files = []
+
+    def _selected_clean_dirs(self) -> list[Path]:
+        dirs = []
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        home = Path.home()
+        if self.chk_temp.get():
+            dirs += [Path(tempfile.gettempdir()), Path(os.environ.get("WINDIR", "C:\\Windows")) / "Temp"]
+        if self.chk_winupd.get():
+            dirs.append(Path(os.environ.get("WINDIR", "C:\\Windows")) / "SoftwareDistribution" / "Download")
+        if self.chk_shaders.get():
+            dirs += [local / "AMD" / "DxCache", local / "NVIDIA" / "DXCache", local / "D3DSCache"]
+        if self.chk_dev.get():
+            dirs += [local / "pip" / "Cache", home / ".gradle" / "caches", home / ".cache" / "huggingface" / "hub"]
+        return [d for d in dirs if d.exists()]
+
+    def scan_junk(self):
+        self.clean_log.delete("1.0", "end")
+        self.junk_files.clear()
+        total = 0
+        for folder in self._selected_clean_dirs():
+            self.clean_log.insert("end", f">> SCANNING: {folder}\n")
+            for item in folder.glob("*"):
+                try:
+                    size = item.stat().st_size if item.is_file() else 0
+                    self.junk_files.append(item)
+                    total += size
+                except Exception:
+                    pass
+        if self.chk_recycle.get():
+            self.clean_log.insert("end", ">> QUEUED: Windows Recycle Bin\n")
+        self.clean_log.insert("end", f"\nFOUND {len(self.junk_files)} ITEMS // EST. {format_bytes(total)}\n")
+        self.status_var.set(f"CLEAN SCAN COMPLETE: {len(self.junk_files)} ITEMS")
+
+    def purge_junk(self):
+        if self.dry_run.get():
+            self.clean_log.insert("end", f"\n[DRY RUN] WOULD PURGE {len(self.junk_files)} ITEMS"
+                                         f"{' + RECYCLE BIN' if self.chk_recycle.get() else ''}.\n")
+            self.status_var.set("DRY RUN: NO FILES DELETED")
+            return
+        removed = 0
+        for item in list(self.junk_files):
+            try:
+                if item.is_file() or item.is_symlink():
+                    item.unlink()
+                elif item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+                removed += 1
+            except Exception:
+                pass
+        if self.chk_recycle.get():
+            subprocess.run(["powershell", "-NoProfile", "-Command", "Clear-RecycleBin -Force -ErrorAction SilentlyContinue"], capture_output=True)
+            self.clean_log.insert("end", ">> EMPTIED RECYCLE BIN.\n")
+        self.clean_log.insert("end", f"\n>> PURGED {removed} ITEMS.\n")
+        self.status_var.set(f"PURGE COMPLETE: {removed} ITEMS REMOVED")
+        self.beep(1100, 60)
+
+    # ---------- Tab 2: WARP ----------
+    def _build_warp_tab(self):
+        frm = tk.Frame(self.tab_warp, padx=16, pady=16)
+        frm.pack(fill="both", expand=True)
+
+        tk.Label(frm, text="SOURCE FOLDER (TO RELOCATE):", font=("Consolas", 10, "bold")).grid(row=0, column=0, sticky="w", pady=6)
+        self.warp_src = tk.Entry(frm, width=62, font=("Consolas", 10))
+        self.warp_src.grid(row=0, column=1, padx=8)
+        self._make_btn(frm, "BROWSE", lambda: self._pick_dir(self.warp_src)).grid(row=0, column=2)
+
+        tk.Label(frm, text="DESTINATION PARENT DRIVE/DIR:", font=("Consolas", 10, "bold")).grid(row=1, column=0, sticky="w", pady=6)
+        self.warp_dst = tk.Entry(frm, width=62, font=("Consolas", 10))
+        self.warp_dst.grid(row=1, column=1, padx=8)
+        self._make_btn(frm, "BROWSE", lambda: self._pick_dir(self.warp_dst)).grid(row=1, column=2)
+
+        self._make_btn(frm, "EXECUTE WARP (ROBOCOPY + MKLINK /J)", self.run_warp).grid(row=2, column=1, sticky="w", pady=14)
+
+        self.warp_log = tk.Text(frm, height=16, font=("Consolas", 10), bd=2, relief="sunken")
+        self.warp_log.grid(row=3, column=0, columnspan=3, sticky="nsew", pady=8)
+        frm.rowconfigure(3, weight=1)
+        frm.columnconfigure(1, weight=1)
+
+    def run_warp(self):
+        src = Path(self.warp_src.get().strip())
+        dst_parent = Path(self.warp_dst.get().strip())
+        if not src.exists() or not dst_parent.exists():
+            messagebox.showerror("WARP ERROR", "Select valid source and destination directories.")
+            return
+        target = dst_parent / src.name
+        if self.dry_run.get():
+            self.warp_log.insert("end", f"[DRY RUN] WOULD ROBOCOPY: {src} -> {target}\n")
+            self.warp_log.insert("end", f"[DRY RUN] WOULD MKLINK /J: {src} ==> {target}\n")
+            return
+        self.warp_log.insert("end", f">> WARPING {src} -> {target}\n")
+
+        def worker():
+            res = subprocess.run(["robocopy", str(src), str(target), "/E", "/COPYALL", "/R:1", "/W:1"], capture_output=True, text=True)
+            if res.returncode >= 8:
+                self.warp_log.insert("end", f"!! ROBOCOPY FAILED (CODE {res.returncode})\n")
+                return
+            shutil.rmtree(src)
+            mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(src), str(target)], capture_output=True, text=True)
+            if mk.returncode == 0:
+                self.warp_records.append({"source": str(src), "target": str(target)})
+                self._save_warp_db()
+                self.warp_log.insert("end", f">> JUNCTION CREATED: {src} ==> {target}\n")
+                self.refresh_unwarp_list()
+                self.beep(1100, 60)
             else:
-                color = "#1B223A"
-            c.create_rectangle(x0, 3, x1, h - 3, fill=color, outline="")
+                self.warp_log.insert("end", f"!! MKLINK FAILED: {mk.stderr}\n")
 
-    # ---------------- TAB 1: SCAN & CLEAN ----------------
-    def build_cleanup_tab(self):
-        tab = ttk.Frame(self.notebook, style="Panel.TFrame", padding=12)
-        self.notebook.add(tab, text=" 01 // CLEAN ")
+        threading.Thread(target=worker, daemon=True).start()
 
-        ctrl = ttk.Frame(tab, style="Panel.TFrame")
-        ctrl.pack(fill="x", pady=(0, 10))
+    # ---------- Tab 3: OPTIMIZE ----------
+    def _build_optimize_tab(self):
+        frm = tk.Frame(self.tab_opt, padx=16, pady=16)
+        frm.pack(fill="both", expand=True)
 
-        self.scan_btn = ttk.Button(ctrl, text="▶ SCAN DRIVE", style="Cyan.TButton", command=self.start_scan)
-        self.scan_btn.pack(side="left")
+        top = tk.Frame(frm)
+        top.pack(fill="x", pady=(0, 10))
+        tk.Label(top, text="DRIVE LETTER (e.g. C:):", font=("Consolas", 10, "bold")).pack(side="left")
+        self.opt_drive = tk.Entry(top, width=8, font=("Consolas", 11, "bold"))
+        self.opt_drive.insert(0, "C:")
+        self.opt_drive.pack(side="left", padx=8)
+        self._make_btn(top, "RUN DEFRAG /O (TRIM / OPTIMIZE)", self.run_optimize).pack(side="left", padx=6)
 
-        self.delete_btn = ttk.Button(
-            ctrl, text="✖ PURGE SELECTED", style="Pink.TButton", command=self.delete_selected, state="disabled"
-        )
-        self.delete_btn.pack(side="left", padx=8)
-
-        self.select_all_btn = ttk.Button(
-            ctrl, text="☑ SELECT ALL", style="Mint.TButton", command=self.select_all_files, state="disabled"
-        )
-        self.select_all_btn.pack(side="left")
-
-        self.scan_status = ttk.Label(ctrl, text="STANDBY", style="Panel.TLabel", foreground=NEON_AMBER, font=FONT_BOLD)
-        self.scan_status.pack(side="right")
-
-        tree_frame = ttk.Frame(tab, style="Panel.TFrame")
-        tree_frame.pack(fill="both", expand=True)
-
-        self.tree = ttk.Treeview(tree_frame, columns=("path", "size"), show="headings", selectmode="extended")
-        self.tree.heading("path", text="FILE PATH")
-        self.tree.heading("size", text="SIZE")
-        self.tree.column("path", width=680)
-        self.tree.column("size", width=110, anchor="e")
-
-        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-
-        self.tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-    # ---------------- TAB 2: MOVE PROGRAMS ----------------
-    def build_move_tab(self):
-        self.move_tab = ttk.Frame(self.notebook, style="Panel.TFrame", padding=12)
-        self.notebook.add(self.move_tab, text=" 02 // WARP ")
-
-        info = (
-            "Relocates a program folder (or heavy subfolder) to another drive and drops an NTFS "
-            "Directory Junction (mklink /J) at the original path so Windows and shortcuts never break.\n"
-            "Close the target program completely before warping it."
-        )
-        ttk.Label(self.move_tab, text=info, style="Muted.TLabel", wraplength=820, justify="left").pack(anchor="w", pady=(0, 12))
-
-        form = ttk.Frame(self.move_tab, style="Panel.TFrame")
-        form.pack(fill="x")
-
-        ttk.Label(form, text="SOURCE FOLDER:", style="Panel.TLabel", foreground=NEON_CYAN, font=FONT_BOLD).grid(row=0, column=0, sticky="w", pady=6)
-        self.src_var = tk.StringVar()
-        ttk.Entry(form, textvariable=self.src_var, width=70).grid(row=0, column=1, padx=8)
-        ttk.Button(form, text="BROWSE", style="Cyan.TButton", command=self.browse_src).grid(row=0, column=2)
-
-        ttk.Label(form, text="DESTINATION PARENT:", style="Panel.TLabel", foreground=NEON_CYAN, font=FONT_BOLD).grid(row=1, column=0, sticky="w", pady=6)
-        self.dst_var = tk.StringVar()
-        ttk.Entry(form, textvariable=self.dst_var, width=70).grid(row=1, column=1, padx=8)
-        ttk.Button(form, text="BROWSE", style="Cyan.TButton", command=self.browse_dst).grid(row=1, column=2)
-
-        self.move_btn = ttk.Button(
-            self.move_tab, text="⚡ WARP FOLDER & CREATE JUNCTION", style="Pink.TButton", command=self.start_move
-        )
-        self.move_btn.pack(anchor="w", pady=12)
-
-        self.move_log = scrolledtext.ScrolledText(
-            self.move_tab, height=13, state="disabled", font=FONT_MONO,
-            bg=BG_INPUT, fg=NEON_MINT, insertbackground=NEON_CYAN,
-            relief="flat", highlightthickness=1, highlightbackground=BORDER_GLOW
-        )
-        self.move_log.pack(fill="both", expand=True)
-
-    # ---------------- TAB 3: OPTIMIZE DRIVE ----------------
-    def build_optimize_tab(self):
-        tab = ttk.Frame(self.notebook, style="Panel.TFrame", padding=12)
-        self.notebook.add(tab, text=" 03 // OPTIMIZE ")
-
-        info = (
-            "Engages Windows' native drive optimizer (defrag.exe /O) on the selected drive.\n"
-            "Automatically performs TRIM on SSDs and Defragmentation on HDDs."
-        )
-        ttk.Label(tab, text=info, style="Muted.TLabel", wraplength=820, justify="left").pack(anchor="w", pady=(0, 12))
-
-        self.opt_btn = ttk.Button(
-            tab, text="✦ OPTIMIZE SELECTED DRIVE", style="Mint.TButton", command=self.start_optimize
-        )
-        self.opt_btn.pack(anchor="w", pady=(0, 12))
-
-        self.opt_log = scrolledtext.ScrolledText(
-            tab, height=16, state="disabled", font=FONT_MONO,
-            bg=BG_INPUT, fg=NEON_CYAN, insertbackground=NEON_CYAN,
-            relief="flat", highlightthickness=1, highlightbackground=BORDER_GLOW
-        )
+        self.opt_log = tk.Text(frm, font=("Consolas", 10), bd=2, relief="sunken")
         self.opt_log.pack(fill="both", expand=True)
 
-    # ---------------- TAB 4: SPACE HOGS ----------------
-    def build_space_hogs_tab(self):
-        tab = ttk.Frame(self.notebook, style="Panel.TFrame", padding=12)
-        self.notebook.add(tab, text=" 04 // SPACE HOGS ")
-
-        ctrl = ttk.Frame(tab, style="Panel.TFrame")
-        ctrl.pack(fill="x", pady=(0, 10))
-
-        self.hog_scan_btn = ttk.Button(
-            ctrl, text="▶ SCAN FOLDERS", style="Cyan.TButton", command=self.start_hog_scan
-        )
-        self.hog_scan_btn.pack(side="left")
-
-        self.hog_open_btn = ttk.Button(
-            ctrl, text="📂 OPEN IN EXPLORER", style="Mint.TButton", command=self.open_selected_hog, state="disabled"
-        )
-        self.hog_open_btn.pack(side="left", padx=8)
-
-        self.hog_warp_btn = ttk.Button(
-            ctrl, text="⚡ SEND TO WARP TAB", style="Pink.TButton", command=self.send_hog_to_warp, state="disabled"
-        )
-        self.hog_warp_btn.pack(side="left")
-
-        self.hog_status = ttk.Label(ctrl, text="STANDBY", style="Panel.TLabel", foreground=NEON_AMBER, font=FONT_BOLD)
-        self.hog_status.pack(side="right")
-
-        tree_frame = ttk.Frame(tab, style="Panel.TFrame")
-        tree_frame.pack(fill="both", expand=True)
-
-        self.hog_tree = ttk.Treeview(
-            tree_frame, columns=("folder", "size", "pct"), show="headings", selectmode="browse"
-        )
-        self.hog_tree.heading("folder", text="FOLDER PATH")
-        self.hog_tree.heading("size", text="TOTAL SIZE")
-        self.hog_tree.heading("pct", text="% OF DRIVE")
-        self.hog_tree.column("folder", width=590)
-        self.hog_tree.column("size", width=110, anchor="e")
-        self.hog_tree.column("pct", width=95, anchor="e")
-
-        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.hog_tree.yview)
-        self.hog_tree.configure(yscrollcommand=scrollbar.set)
-
-        self.hog_tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-    # ---------------- TAB 5: UNWARP / JUNCTIONS ----------------
-    def build_unwarp_tab(self):
-        tab = ttk.Frame(self.notebook, style="Panel.TFrame", padding=12)
-        self.notebook.add(tab, text=" 05 // UNWARP ")
-
-        ctrl = ttk.Frame(tab, style="Panel.TFrame")
-        ctrl.pack(fill="x", pady=(0, 10))
-
-        self.unwarp_btn = ttk.Button(
-            ctrl, text="↩ UNWARP (MOVE BACK)", style="Pink.TButton", command=self.start_unwarp
-        )
-        self.unwarp_btn.pack(side="left")
-
-        self.scan_junc_btn = ttk.Button(
-            ctrl, text="🔍 SCAN DRIVE FOR JUNCTIONS", style="Cyan.TButton", command=self.start_junction_scan
-        )
-        self.scan_junc_btn.pack(side="left", padx=8)
-
-        ttk.Button(
-            ctrl, text="↻ REFRESH LIST", style="Mint.TButton", command=self.refresh_warp_list
-        ).pack(side="left")
-
-        self.unwarp_status = ttk.Label(ctrl, text="READY", style="Panel.TLabel", foreground=NEON_AMBER, font=FONT_BOLD)
-        self.unwarp_status.pack(side="right")
-
-        tree_frame = ttk.Frame(tab, style="Panel.TFrame")
-        tree_frame.pack(fill="both", expand=True, pady=(0, 10))
-
-        self.warp_tree = ttk.Treeview(
-            tree_frame, columns=("src", "dst", "status"), show="headings", selectmode="browse"
-        )
-        self.warp_tree.heading("src", text="ORIGINAL PATH (JUNCTION)")
-        self.warp_tree.heading("dst", text="CURRENT LOCATION (TARGET)")
-        self.warp_tree.heading("status", text="STATUS")
-        self.warp_tree.column("src", width=340)
-        self.warp_tree.column("dst", width=340)
-        self.warp_tree.column("status", width=115, anchor="center")
-
-        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.warp_tree.yview)
-        self.warp_tree.configure(yscrollcommand=scrollbar.set)
-
-        self.warp_tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        self.unwarp_log = scrolledtext.ScrolledText(
-            tab, height=7, state="disabled", font=FONT_MONO,
-            bg=BG_INPUT, fg=NEON_MINT, insertbackground=NEON_CYAN,
-            relief="flat", highlightthickness=1, highlightbackground=BORDER_GLOW
-        )
-        self.unwarp_log.pack(fill="x")
-
-    # ---------------- DRIVE HELPERS ----------------
-    def refresh_drives(self):
-        drives = get_available_drives()
-        self.drive_combo["values"] = drives
-        if drives and self.drive_var.get() not in drives:
-            self.drive_var.set(drives[0])
-        self.update_drive_info()
-
-    def update_drive_info(self):
-        drive = self.drive_var.get()
-        if not drive:
+    def run_optimize(self):
+        drive = self.opt_drive.get().strip()
+        if self.dry_run.get():
+            self.opt_log.insert("end", f"[DRY RUN] WOULD RUN: defrag.exe {drive} /O\n")
             return
-        try:
-            usage = shutil.disk_usage(drive)
-            self.used_pct = (usage.used / usage.total) * 100
-            self.draw_capacity_meter()
-            self.space_label.config(
-                text=f"FREE: {format_size(usage.free)} / TOTAL: {format_size(usage.total)} ({self.used_pct:.1f}% USED)"
-            )
-        except Exception as e:
-            self.space_label.config(text=f"ERROR: {e}")
+        self.opt_log.insert("end", f">> OPTIMIZING {drive} (REQUIRES ADMIN)...\n")
 
-    # ---------------- SCAN & CLEAN LOGIC ----------------
-    def start_scan(self):
-        drive = self.drive_var.get()
-        if not drive:
+        def worker():
+            res = subprocess.run(["defrag.exe", drive, "/O"], capture_output=True, text=True)
+            self.opt_log.insert("end", res.stdout + res.stderr + "\n>> DONE.\n")
+            self.beep(1100, 60)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------- Tab 4: SPACE HOGS ----------
+    def _build_hogs_tab(self):
+        top = tk.Frame(self.tab_hogs, padx=12, pady=10)
+        top.pack(fill="x")
+        self.hogs_dir = tk.Entry(top, width=48, font=("Consolas", 10))
+        self.hogs_dir.insert(0, str(Path.home()))
+        self.hogs_dir.pack(side="left", padx=(0, 8))
+        self._make_btn(top, "BROWSE", lambda: self._pick_dir(self.hogs_dir)).pack(side="left", padx=4)
+        self._make_btn(top, "SCAN TOP FOLDERS", self.scan_hogs).pack(side="left", padx=4)
+        self._make_btn(top, "EXPORT LOG", lambda: self._export_text(self.hogs_log.get("1.0", "end"), "SpaceHogs")).pack(side="right", padx=4)
+
+        self.hogs_log = tk.Text(self.tab_hogs, font=("Consolas", 10), bd=2, relief="sunken")
+        self.hogs_log.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+    def scan_hogs(self):
+        root = Path(self.hogs_dir.get().strip())
+        if not root.exists():
             return
-        self.tree.delete(*self.tree.get_children())
-        self.found_files.clear()
-        self.scan_btn.config(state="disabled")
-        self.delete_btn.config(state="disabled")
-        self.select_all_btn.config(state="disabled")
-        self.scan_status.config(text="SCANNING...")
+        self.hogs_log.delete("1.0", "end")
+        self.hogs_log.insert("end", f">> ANALYZING {root}...\n")
 
-        threading.Thread(target=self._scan_worker, args=(drive,), daemon=True).start()
+        def worker():
+            sizes = []
+            for entry in root.iterdir():
+                if entry.is_dir():
+                    total = 0
+                    for r, _, files in os.walk(entry):
+                        for f in files:
+                            try:
+                                total += (Path(r) / f).stat().st_size
+                            except Exception:
+                                pass
+                    sizes.append((total, entry.name))
+            sizes.sort(reverse=True)
+            for sz, name in sizes[:25]:
+                self.hogs_log.insert("end", f"{format_bytes(sz)}  |  {name}\n")
+            self.status_var.set("SPACE HOGS SCAN COMPLETE")
+            self.beep(1100, 60)
 
-    def _scan_worker(self, drive):
-        targets = []
-        junk_exts = {".tmp", ".temp", ".log", ".bak", ".old"}
+        threading.Thread(target=worker, daemon=True).start()
 
-        sys_drive = os.environ.get("SystemDrive", "C:") + "\\"
-        temp_dirs = []
-        if drive.upper() == sys_drive.upper():
-            temp_dirs = [
-                os.environ.get("TEMP", ""),
-                os.path.join(sys_drive, "Windows", "Temp"),
-                os.path.join(sys_drive, "Windows", "SoftwareDistribution", "Download"),
-            ]
+    # ---------- Tab 5: UNWARP ----------
+    def _build_unwarp_tab(self):
+        top = tk.Frame(self.tab_unwarp, padx=12, pady=10)
+        top.pack(fill="x")
+        tk.Label(top, text="ACTIVE WARPED JUNCTIONS", font=("Consolas", 10, "bold")).pack(side="left")
+        self._make_btn(top, "EXPORT LOG", lambda: self._export_text("\n".join(self.unwarp_list.get(0, "end")), "Unwarp")).pack(side="right", padx=4)
+        self._make_btn(top, "REFRESH", self.refresh_unwarp_list).pack(side="right", padx=4)
+        self._make_btn(top, "UNWARP SELECTED", self.run_unwarp).pack(side="right", padx=4)
 
-        seen = set()
+        self.unwarp_list = tk.Listbox(self.tab_unwarp, font=("Consolas", 10), bd=2, relief="sunken")
+        self.unwarp_list.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.refresh_unwarp_list()
 
-        for tdir in temp_dirs:
-            if not tdir or not os.path.isdir(tdir):
-                continue
-            for root_dir, _, files in os.walk(tdir):
-                for name in files:
-                    fpath = os.path.join(root_dir, name)
-                    if fpath in seen:
-                        continue
+    def refresh_unwarp_list(self):
+        self.unwarp_list.delete(0, "end")
+        for rec in self.warp_records:
+            self.unwarp_list.insert("end", f"{rec['source']}  <==>  {rec['target']}")
+
+    def run_unwarp(self):
+        sel = self.unwarp_list.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        rec = self.warp_records[idx]
+        src, tgt = Path(rec["source"]), Path(rec["target"])
+        if self.dry_run.get():
+            self.status_var.set(f"[DRY RUN] WOULD UNWARP: {tgt} -> {src}")
+            return
+
+        def worker():
+            subprocess.run(["cmd", "/c", "rmdir", str(src)], capture_output=True)
+            res = subprocess.run(["robocopy", str(tgt), str(src), "/E", "/COPYALL", "/R:1", "/W:1"], capture_output=True)
+            if res.returncode < 8:
+                shutil.rmtree(tgt, ignore_errors=True)
+                self.warp_records.pop(idx)
+                self._save_warp_db()
+                self.refresh_unwarp_list()
+                self.status_var.set(f"UNWARPED: {src}")
+                self.beep(1100, 60)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------- Tab 6: DUPLICATE FILE HUNTER ----------
+    def _build_dupes_tab(self):
+        top = tk.Frame(self.tab_dupes, padx=12, pady=10)
+        top.pack(fill="x")
+        self.dupes_dir = tk.Entry(top, width=44, font=("Consolas", 10))
+        self.dupes_dir.insert(0, str(Path.home() / "Downloads"))
+        self.dupes_dir.pack(side="left", padx=(0, 8))
+        self._make_btn(top, "BROWSE", lambda: self._pick_dir(self.dupes_dir)).pack(side="left", padx=4)
+        self._make_btn(top, "SCAN DUPES", self.scan_dupes).pack(side="left", padx=4)
+        self._make_btn(top, "DELETE SELECTED", self.delete_selected_dupes).pack(side="right", padx=4)
+
+        self.dupes_list = tk.Listbox(self.tab_dupes, selectmode="extended", font=("Consolas", 9), bd=2, relief="sunken")
+        self.dupes_list.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+    def scan_dupes(self):
+        root = Path(self.dupes_dir.get().strip())
+        if not root.exists():
+            return
+        self.dupes_list.delete(0, "end")
+        self.dupe_paths.clear()
+        self.status_var.set(f"PASS 1/2: GROUPING BY SIZE IN {root}...")
+
+        def worker():
+            by_size = defaultdict(list)
+            for r, _, files in os.walk(root):
+                for f in files:
+                    p = Path(r) / f
                     try:
-                        size = os.path.getsize(fpath)
-                        targets.append((fpath, size))
-                        seen.add(fpath)
-                    except OSError:
+                        sz = p.stat().st_size
+                        if sz > 0:
+                            by_size[sz].append(p)
+                    except Exception:
                         pass
 
-        skip_dirs = {"Windows", "Program Files", "Program Files (x86)", "$Recycle.Bin", "System Volume Information"}
-        for root_dir, dirs, files in os.walk(drive):
-            if root_dir == drive:
-                dirs[:] = [d for d in dirs if d not in skip_dirs]
-            for name in files:
-                ext = os.path.splitext(name)[1].lower()
-                if ext in junk_exts:
-                    fpath = os.path.join(root_dir, name)
-                    if fpath in seen:
-                        continue
+            self.status_var.set("PASS 2/2: HASHING SIZE MATCHES (SHA-256)...")
+            by_hash = defaultdict(list)
+            for sz, paths in by_size.items():
+                if len(paths) < 2:
+                    continue
+                for p in paths:
                     try:
-                        size = os.path.getsize(fpath)
-                        if size > 0:
-                            targets.append((fpath, size))
-                            seen.add(fpath)
-                    except OSError:
+                        by_hash[(sz, sha256_file(p))].append(p)
+                    except Exception:
                         pass
 
-        targets.sort(key=lambda x: x[1], reverse=True)
-        self.root.after(0, lambda: self._populate_scan_results(targets))
+            found = 0
+            for (sz, _), paths in by_hash.items():
+                if len(paths) > 1:
+                    for p in paths[1:]:  # Keep first copy, list extra duplicates
+                        self.dupe_paths.append(p)
+                        self.dupes_list.insert("end", f"{format_bytes(sz)}  |  {p}")
+                        found += 1
+            self.status_var.set(f"DUPLICATE SCAN COMPLETE: {found} EXTRA COPIES FOUND")
+            self.beep(1100, 60)
 
-    def _populate_scan_results(self, targets):
-        self.found_files = targets
-        total_size = sum(size for _, size in targets)
-        for path, size in targets[:2000]:
-            self.tree.insert("", "end", values=(path, format_size(size)))
+        threading.Thread(target=worker, daemon=True).start()
 
-        self.scan_btn.config(state="normal")
-        if targets:
-            self.delete_btn.config(state="normal")
-            self.select_all_btn.config(state="normal")
-        self.scan_status.config(
-            text=f"{len(targets)} FILES // {format_size(total_size)} RECLAIMABLE"
-        )
-
-    def select_all_files(self):
-        self.tree.selection_set(self.tree.get_children())
-
-    def delete_selected(self):
-        selected = self.tree.selection()
-        if not selected:
-            messagebox.showinfo("Nothing Selected", "Select one or more files to purge.")
+    def delete_selected_dupes(self):
+        idxs = list(self.dupes_list.curselection())
+        if not idxs:
             return
-
-        if not messagebox.askyesno(
-            "Confirm Purge",
-            f"Permanently delete {len(selected)} selected file(s)?",
-        ):
+        if self.dry_run.get():
+            self.status_var.set(f"[DRY RUN] WOULD DELETE {len(idxs)} DUPLICATE FILES")
             return
-
+        if not messagebox.askyesno("CONFIRM DELETE", f"Permanently delete {len(idxs)} selected duplicate file(s)?"):
+            return
         deleted = 0
-        failed = 0
-        for item in selected:
-            path = self.tree.item(item, "values")[0]
+        for idx in reversed(idxs):
+            p = self.dupe_paths[idx]
             try:
-                os.remove(path)
-                self.tree.delete(item)
+                p.unlink()
+                self.dupe_paths.pop(idx)
+                self.dupes_list.delete(idx)
                 deleted += 1
-            except OSError:
-                failed += 1
-
-        self.update_drive_info()
-        messagebox.showinfo(
-            "Purge Complete",
-            f"Deleted: {deleted} file(s)\nSkipped (in use or locked): {failed} file(s)",
-        )
-
-    # ---------------- MOVE PROGRAM LOGIC ----------------
-    def browse_src(self):
-        path = filedialog.askdirectory(title="Select Program or Subfolder to Warp")
-        if path:
-            self.src_var.set(os.path.normpath(path))
-
-    def browse_dst(self):
-        path = filedialog.askdirectory(title="Select Destination Parent Folder on Another Drive")
-        if path:
-            self.dst_var.set(os.path.normpath(path))
-
-    def append_log(self, widget, text):
-        widget.config(state="normal")
-        widget.insert("end", text + "\n")
-        widget.see("end")
-        widget.config(state="disabled")
-
-    def start_move(self):
-        src = self.src_var.get().strip()
-        dst_parent = self.dst_var.get().strip()
-
-        if not src or not dst_parent or not os.path.isdir(src) or not os.path.isdir(dst_parent):
-            messagebox.showerror("Invalid Paths", "Please select valid existing source and destination folders.")
-            return
-
-        if is_reparse_point_path(src):
-            messagebox.showerror("Already a Junction", "The selected source folder is already a junction/link.")
-            return
-
-        folder_name = os.path.basename(src.rstrip("\\"))
-        dst = os.path.join(dst_parent, folder_name)
-
-        if os.path.exists(dst):
-            messagebox.showerror("Destination Exists", f"Target already exists:\n{dst}")
-            return
-
-        if not messagebox.askyesno(
-            "Confirm Warp",
-            f"Move:\n{src}\n\nTo:\n{dst}\n\nAnd create an NTFS junction at the original path?",
-        ):
-            return
-
-        self.move_btn.config(state="disabled")
-        self.append_log(self.move_log, f">> WARP INITIATED: {src} -> {dst}")
-        threading.Thread(target=self._move_worker, args=(src, dst), daemon=True).start()
-
-    def _move_worker(self, src, dst):
-        try:
-            cmd = ["robocopy", src, dst, "/E", "/MOVE", "/COPYALL", "/R:1", "/W:1", "/NP", "/NFL", "/NDL"]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            self.root.after(0, lambda: self.append_log(self.move_log, proc.stdout.strip()))
-
-            if proc.returncode >= 8:
-                raise RuntimeError(f"Robocopy failed (code {proc.returncode}). Close any running files and retry.")
-
-            if os.path.exists(src):
-                shutil.rmtree(src)
-
-            mklink_cmd = f'mklink /J "{src}" "{dst}"'
-            link_proc = subprocess.run(["cmd", "/c", mklink_cmd], capture_output=True, text=True)
-            if link_proc.returncode != 0:
-                raise RuntimeError(f"Junction failed: {link_proc.stderr or link_proc.stdout}")
-
-            # Record in persistent warp database
-            db = load_warp_db()
-            db = [e for e in db if os.path.normcase(e["src"]) != os.path.normcase(src)]
-            db.append({"src": os.path.normpath(src), "dst": os.path.normpath(dst)})
-            save_warp_db(db)
-
-            self.root.after(0, lambda: self.append_log(self.move_log, link_proc.stdout.strip()))
-            self.root.after(0, lambda: self.append_log(self.move_log, ">> SUCCESS: Program warped and linked.\n"))
-            self.root.after(0, self.update_drive_info)
-            self.root.after(0, self.refresh_warp_list)
-        except Exception as e:
-            self.root.after(0, lambda err=e: self.append_log(self.move_log, f">> ERROR: {err}\n"))
-        finally:
-            self.root.after(0, lambda: self.move_btn.config(state="normal"))
-
-    # ---------------- OPTIMIZE DRIVE LOGIC ----------------
-    def start_optimize(self):
-        drive = self.drive_var.get().rstrip("\\")
-        if not drive:
-            return
-        self.opt_btn.config(state="disabled")
-        self.append_log(self.opt_log, f">> ENGAGING OPTIMIZER: defrag {drive} /O /U /V")
-        threading.Thread(target=self._optimize_worker, args=(drive,), daemon=True).start()
-
-    def _optimize_worker(self, drive):
-        try:
-            proc = subprocess.Popen(
-                ["defrag", drive, "/O", "/U", "/V"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            for line in proc.stdout:
-                cleaned = line.strip()
-                if cleaned:
-                    self.root.after(0, lambda l=cleaned: self.append_log(self.opt_log, l))
-            proc.wait()
-            self.root.after(0, lambda: self.append_log(self.opt_log, f">> COMPLETE (Exit Code: {proc.returncode})\n"))
-        except Exception as e:
-            self.root.after(0, lambda err=e: self.append_log(self.opt_log, f">> ERROR: {err}\n"))
-        finally:
-            self.root.after(0, lambda: self.opt_btn.config(state="normal"))
-
-    # ---------------- SPACE HOGS LOGIC ----------------
-    def start_hog_scan(self):
-        drive = self.drive_var.get()
-        if not drive:
-            return
-        self.hog_tree.delete(*self.hog_tree.get_children())
-        self.hog_scan_btn.config(state="disabled")
-        self.hog_open_btn.config(state="disabled")
-        self.hog_warp_btn.config(state="disabled")
-        self.hog_status.config(text="SCANNING FOLDERS...")
-
-        threading.Thread(target=self._hog_scan_worker, args=(drive,), daemon=True).start()
-
-    def _hog_scan_worker(self, drive):
-        folder_sizes = []
-        skip_root = {"$Recycle.Bin", "System Volume Information"}
-
-        def scan_dir(path, depth):
-            total = 0
-            try:
-                with os.scandir(path) as it:
-                    for entry in it:
-                        if depth == 0 and entry.name in skip_root:
-                            continue
-                        try:
-                            if entry.is_dir(follow_symlinks=False):
-                                if is_reparse_point(entry):
-                                    continue
-                                total += scan_dir(entry.path, depth + 1)
-                            elif entry.is_file(follow_symlinks=False):
-                                total += entry.stat(follow_symlinks=False).st_size
-                        except OSError:
-                            pass
-            except OSError:
+            except Exception:
                 pass
+        self.status_var.set(f"DELETED {deleted} DUPLICATE FILE(S)")
+        self.beep(1100, 60)
 
-            if 1 <= depth <= 3 and total >= 50 * 1024 * 1024:
-                folder_sizes.append((path, total))
-            return total
+    # ---------- Tab 7: DRIVE HEALTH (CND BARS) ----------
+    def _build_health_tab(self):
+        top = tk.Frame(self.tab_health, padx=12, pady=10)
+        top.pack(fill="x")
+        tk.Label(top, text="PHYSICAL DRIVE CONDITION (S.M.A.R.T. / CND)", font=("Consolas", 11, "bold")).pack(side="left")
+        self._make_btn(top, "REFRESH CND", self.scan_health).pack(side="right", padx=4)
 
-        try:
-            drive_total = shutil.disk_usage(drive).total
-        except OSError:
-            drive_total = 1
+        self.health_log = tk.Text(self.tab_health, font=("Consolas", 10), bd=2, relief="sunken")
+        self.health_log.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.after(400, self.scan_health)
 
-        scan_dir(drive, 0)
-        folder_sizes.sort(key=lambda x: x[1], reverse=True)
-        top_hogs = folder_sizes[:150]
+    def scan_health(self):
+        self.health_log.delete("1.0", "end")
+        self.health_log.insert("end", ">> QUERYING WINDOWS STORAGE RELIABILITY COUNTERS...\n\n")
 
-        self.root.after(0, lambda: self._populate_hog_results(top_hogs, drive_total))
-
-    def _populate_hog_results(self, top_hogs, drive_total):
-        for path, size in top_hogs:
-            pct = (size / drive_total) * 100
-            self.hog_tree.insert("", "end", values=(path, format_size(size), f"{pct:.1f}%"))
-
-        self.hog_scan_btn.config(state="normal")
-        if top_hogs:
-            self.hog_open_btn.config(state="normal")
-            self.hog_warp_btn.config(state="normal")
-            self.hog_status.config(text=f"SHOWING TOP {len(top_hogs)} FOLDERS (>50 MB)")
-        else:
-            self.hog_status.config(text="NO FOLDERS OVER 50 MB FOUND")
-
-    def open_selected_hog(self):
-        selected = self.hog_tree.selection()
-        if not selected:
-            messagebox.showinfo("Nothing Selected", "Select a folder to open in Explorer.")
-            return
-        folder = self.hog_tree.item(selected[0], "values")[0]
-        if os.path.isdir(folder):
-            os.startfile(folder)
-
-    def send_hog_to_warp(self):
-        selected = self.hog_tree.selection()
-        if not selected:
-            messagebox.showinfo("Nothing Selected", "Select a folder to send to the Warp tab.")
-            return
-        folder = self.hog_tree.item(selected[0], "values")[0]
-        self.src_var.set(os.path.normpath(folder))
-        self.notebook.select(self.move_tab)
-
-    # ---------------- UNWARP / JUNCTION MANAGER LOGIC ----------------
-    def refresh_warp_list(self):
-        self.warp_tree.delete(*self.warp_tree.get_children())
-        db = load_warp_db()
-        for entry in db:
-            src = entry.get("src", "")
-            dst = entry.get("dst", "")
-            src_is_link = is_reparse_point_path(src)
-            dst_exists = os.path.isdir(dst)
-
-            if src_is_link and dst_exists:
-                status = "ACTIVE"
-            elif not dst_exists:
-                status = "TARGET MISSING"
-            else:
-                status = "LINK REMOVED"
-
-            self.warp_tree.insert("", "end", values=(src, dst, status))
-
-        self.unwarp_status.config(text=f"{len(db)} TRACKED WARP(S)")
-
-    def start_junction_scan(self):
-        drive = self.drive_var.get()
-        if not drive:
-            return
-        self.scan_junc_btn.config(state="disabled")
-        self.unwarp_status.config(text=f"SCANNING {drive} FOR JUNCTIONS...")
-        threading.Thread(target=self._junction_scan_worker, args=(drive,), daemon=True).start()
-
-    def _junction_scan_worker(self, drive):
-        # Skip built-in Windows compatibility junctions
-        skip_names = {
-            "Windows", "$Recycle.Bin", "System Volume Information",
-            "Documents and Settings", "Application Data", "Local Settings",
-            "My Documents", "NetHood", "PrintHood", "Recent", "SendTo",
-            "Start Menu", "Templates", "Cookies", "Default User", "All Users"
-        }
-        found = []
-
-        def walk_junc(path, depth):
-            if depth > 3:
-                return
-            try:
-                with os.scandir(path) as it:
-                    for entry in it:
-                        if entry.name in skip_names:
-                            continue
-                        try:
-                            if entry.is_dir(follow_symlinks=False):
-                                if is_reparse_point(entry):
-                                    target = os.path.realpath(entry.path)
-                                    if os.path.normcase(target) != os.path.normcase(entry.path):
-                                        found.append((os.path.normpath(entry.path), os.path.normpath(target)))
-                                else:
-                                    walk_junc(entry.path, depth + 1)
-                        except OSError:
-                            pass
-            except OSError:
-                pass
-
-        walk_junc(drive, 0)
-
-        # Merge newly discovered junctions into the tracked DB
-        db = load_warp_db()
-        existing = {os.path.normcase(e["src"]) for e in db}
-        added = 0
-        for src, dst in found:
-            if os.path.normcase(src) not in existing:
-                db.append({"src": src, "dst": dst})
-                existing.add(os.path.normcase(src))
-                added += 1
-
-        if added:
-            save_warp_db(db)
-
-        self.root.after(0, lambda: self._finish_junction_scan(added))
-
-    def _finish_junction_scan(self, added):
-        self.scan_junc_btn.config(state="normal")
-        self.refresh_warp_list()
-        self.append_log(self.unwarp_log, f">> SCAN COMPLETE: Added {added} discovered junction(s).")
-
-    def start_unwarp(self):
-        selected = self.warp_tree.selection()
-        if not selected:
-            messagebox.showinfo("Nothing Selected", "Select a warped folder from the list to move back.")
-            return
-
-        src, dst, status = self.warp_tree.item(selected[0], "values")
-        if status != "ACTIVE":
-            messagebox.showerror(
-                "Cannot Unwarp",
-                f"Entry status is '{status}'. Both the junction and target folder must exist to unwarp safely.",
+        def worker():
+            ps = (
+                "Get-PhysicalDisk | ForEach-Object { "
+                "$c = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue; "
+                "[PSCustomObject]@{ Name=$_.FriendlyName; Health=$_.HealthStatus; Media=$_.MediaType; "
+                "SizeGB=[math]::Round($_.Size/1GB,1); Temp=$c.Temperature; Wear=$c.Wear } "
+                "} | ConvertTo-Json"
             )
-            return
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
+            try:
+                data = json.loads(res.stdout) if res.stdout.strip() else []
+                if isinstance(data, dict):
+                    data = [data]
+                for d in data:
+                    wear = d.get("Wear")
+                    cnd = max(0, 100 - int(wear)) if isinstance(wear, (int, float)) else (100 if d.get("Health") == "Healthy" else 40)
+                    bars = max(1, min(20, cnd // 5))
+                    gauge = "█" * bars + "░" * (20 - bars)
+                    temp = f"{d['Temp']}°C" if d.get("Temp") is not None else "N/A"
+                    self.health_log.insert(
+                        "end",
+                        f"DRIVE : {d.get('Name')} ({d.get('Media')}, {d.get('SizeGB')} GB)\n"
+                        f"STATUS: {d.get('Health')}   |   TEMP: {temp}\n"
+                        f"CND   : [{gauge}] {cnd}%\n"
+                        f"{'-' * 66}\n",
+                    )
+            except Exception as exc:
+                self.health_log.insert("end", f"!! UNABLE TO PARSE DRIVE DATA: {exc}\n{res.stderr}\n")
 
-        if not messagebox.askyesno(
-            "Confirm Unwarp",
-            f"Remove junction at:\n{src}\n\nAnd move all files back from:\n{dst}?",
-        ):
-            return
+        threading.Thread(target=worker, daemon=True).start()
 
-        self.unwarp_btn.config(state="disabled")
-        self.append_log(self.unwarp_log, f">> UNWARP INITIATED: {dst} -> {src}")
-        threading.Thread(target=self._unwarp_worker, args=(src, dst), daemon=True).start()
+    # ---------- Theme Engine ----------
+    def apply_theme(self):
+        t = THEMES[self.current_theme.get()]
+        self.configure(bg=t["bg"])
+        self.style.configure("TNotebook", background=t["bg"], borderwidth=0)
+        self.style.configure("TNotebook.Tab", background=t["panel"], foreground=t["fg"], font=("Consolas", 9, "bold"), padding=[8, 4])
+        self.style.map("TNotebook.Tab", background=[("selected", t["dim"])], foreground=[("selected", t["accent"])])
 
-    def _unwarp_worker(self, src, dst):
-        try:
-            # 1. Remove ONLY the junction link (rmdir on a junction never deletes target files)
-            rm_proc = subprocess.run(["cmd", "/c", f'rmdir "{src}"'], capture_output=True, text=True)
-            if rm_proc.returncode != 0:
-                raise RuntimeError(f"Could not remove junction: {rm_proc.stderr or rm_proc.stdout}")
+        def recolor(widget):
+            cls = widget.winfo_class()
+            if cls in ("Frame", "Tk"):
+                widget.configure(bg=t["bg"])
+            elif cls == "Label":
+                widget.configure(bg=t["bg"], fg=t["fg"])
+            elif cls == "Checkbutton":
+                widget.configure(bg=t["bg"], fg=t["fg"], activebackground=t["panel"], activeforeground=t["accent"], selectcolor=t["panel"])
+            elif cls == "Button":
+                widget.configure(bg=t["panel"], fg=t["fg"], activeforeground=t["bg"], activebackground=t["fg"], highlightbackground=t["border"])
+            elif cls in ("Text", "Entry", "Listbox"):
+                widget.configure(bg=t["panel"], fg=t["fg"], insertbackground=t["fg"], selectbackground=t["dim"], selectforeground=t["accent"])
+            for child in widget.winfo_children():
+                recolor(child)
 
-            # 2. Move files back to original location
-            cmd = ["robocopy", dst, src, "/E", "/MOVE", "/COPYALL", "/R:1", "/W:1", "/NP", "/NFL", "/NDL"]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            self.root.after(0, lambda: self.append_log(self.unwarp_log, proc.stdout.strip()))
-
-            if proc.returncode >= 8:
-                # Rollback: recreate junction if robocopy failed
-                subprocess.run(["cmd", "/c", f'mklink /J "{src}" "{dst}"'], capture_output=True, text=True)
-                raise RuntimeError(
-                    f"Robocopy failed (code {proc.returncode}). Close any open files and retry. Junction restored."
-                )
-
-            # 3. Clean up empty target folder
-            if os.path.exists(dst):
-                shutil.rmtree(dst)
-
-            # 4. Remove from warp database
-            db = [e for e in load_warp_db() if os.path.normcase(e["src"]) != os.path.normcase(src)]
-            save_warp_db(db)
-
-            self.root.after(0, lambda: self.append_log(self.unwarp_log, ">> SUCCESS: Folder restored to original drive.\n"))
-            self.root.after(0, self.update_drive_info)
-            self.root.after(0, self.refresh_warp_list)
-        except Exception as e:
-            self.root.after(0, lambda err=e: self.append_log(self.unwarp_log, f">> ERROR: {err}\n"))
-        finally:
-            self.root.after(0, lambda: self.unwarp_btn.config(state="normal"))
+        recolor(self)
+        self.header.configure(bg=t["panel"])
+        for w in (self.dry_chk, self.audio_chk, self.crt_chk):
+            w.configure(bg=t["panel"])
+        self.admin_widget.configure(bg=t["panel"], fg=t["warn"] if not is_admin() else t["fg"])
+        self._draw_crt_banner()
 
 
 if __name__ == "__main__":
-    elevate_if_needed()
-    root = tk.Tk()
-    app = DiskSpriteApp(root)
-    root.mainloop()
+    app = DiskSpriteApp()
+    app.mainloop()
