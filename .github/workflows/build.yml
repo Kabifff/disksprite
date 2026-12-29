@@ -27,9 +27,9 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path "disksprite.ico") {
-            pyinstaller --onefile --windowed --name DiskSprite --icon=disksprite.ico --add-data "disksprite.ico;." disksprite.py
+            pyinstaller --onefile --windowed --name DiskSprite --icon=disksprite.ico --add-data "disksprite.ico;." --add-data "assets;assets" disksprite.py
           } else {
-            pyinstaller --onefile --windowed --name DiskSprite disksprite.py
+            pyinstaller --onefile --windowed --name DiskSprite --add-data "assets;assets" disksprite.py
           }
 
       - name: Build Windows Installer (Inno Setup)

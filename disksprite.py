@@ -2,6 +2,7 @@ import ctypes
 from folder_move import transfer
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -12,16 +13,34 @@ import tkinter as tk
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 try:
     import winsound
 except ImportError:
     winsound = None
 
+VERSION = "1.3.0"
 WARP_DB = Path("warped_folders.json")
+DEFAULT_THEME = "ATOMIC AGE (1950s)"
 
+# "accents" gives each tab its own color. "retro" switches on the 1950s styling:
+# script wordmark, sunburst banner, period fonts and labels without brackets.
 THEMES = {
+    DEFAULT_THEME: {
+        "bg": "#efe3c8",
+        "panel": "#faf2de",
+        "fg": "#3b2e2a",
+        "dim": "#d9c9a3",
+        "scan": "#4f8a87",
+        "sweep": "#619a95",
+        "accent": "#3b2e2a",
+        "warn": "#9a3d2c",
+        "border": "#3b2e2a",
+        "banner_fg": "#faf0da",
+        "accents": ["#dc8f79", "#e0b75f", "#a9b685", "#86b3ab", "#97b4c6", "#bfa3b9", "#e3ad9f"],
+        "retro": True,
+    },
     "PIP-GREEN (FO3/4)": {
         "bg": "#0a120a",
         "panel": "#101f10",
@@ -63,6 +82,17 @@ def resource_path(filename: str) -> Path:
     return base / filename
 
 
+def load_fonts():
+    """Make the bundled fonts available to this process only, without installing them."""
+    if sys.platform != "win32":
+        return
+    for path in resource_path("assets/fonts").glob("*.ttf"):
+        try:
+            ctypes.windll.gdi32.AddFontResourceExW(str(path), 0x10, 0)  # FR_PRIVATE
+        except Exception:
+            pass
+
+
 def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -90,9 +120,9 @@ def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
 class DiskSpriteApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("DISKSPRITE // ROBCO STORAGE CONSOLE v1.1.0")
-        self.geometry("1040x740")
-        self.minsize(900, 620)
+        self.title(f"DiskSprite {VERSION}")
+        self.geometry("1040x780")
+        self.minsize(900, 660)
 
         ico = resource_path("disksprite.ico")
         if ico.exists():
@@ -101,11 +131,17 @@ class DiskSpriteApp(tk.Tk):
             except Exception:
                 pass
 
-        self.current_theme = tk.StringVar(value="PIP-GREEN (FO3/4)")
+        self.current_theme = tk.StringVar(value=DEFAULT_THEME)
         self.scanlines_on = tk.BooleanVar(value=True)
         self.dry_run = tk.BooleanVar(value=False)
         self.audio_on = tk.BooleanVar(value=True)
         self.sweep_y = 0
+        self.orbit = 0.0
+        self.tab_buttons = []
+        try:
+            self.sprite_img = tk.PhotoImage(file=str(resource_path("assets/sprite.png")))
+        except tk.TclError:
+            self.sprite_img = None
 
         self.style = ttk.Style(self)
         self.style.theme_use("clam")
@@ -185,6 +221,7 @@ class DiskSpriteApp(tk.Tk):
                 bd=2,
                 cursor="hand2",
             )
+        self.admin_widget.label = self.admin_widget.cget("text").strip("[ ]")
         self.admin_widget.pack(side="left")
 
         right_hdr = tk.Frame(self.header)
@@ -212,8 +249,17 @@ class DiskSpriteApp(tk.Tk):
         self.theme_menu.pack(side="left")
         self.theme_menu.bind("<<ComboboxSelected>>", lambda e: self.apply_theme())
 
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(fill="both", expand=True, padx=10, pady=6)
+        self.tab_strip = tk.Frame(self)
+        self.tab_strip.pack(fill="x", padx=10, pady=(6, 0))
+        self.accent_bar = tk.Frame(self, height=6)
+        self.accent_bar.pack(fill="x", padx=10)
+
+        # The strip above replaces the notebook's own tabs, which cannot be colored one by one.
+        self.style.layout("Strip.TNotebook.Tab", [])
+        self.nb = ttk.Notebook(self, style="Strip.TNotebook")
+        self.nb.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self.nb.enable_traversal()
+        self.nb.bind("<<NotebookTabChanged>>", lambda e: self._paint_tabs())
 
         self.tab_clean = tk.Frame(self.nb)
         self.tab_warp = tk.Frame(self.nb)
@@ -223,13 +269,21 @@ class DiskSpriteApp(tk.Tk):
         self.tab_dupes = tk.Frame(self.nb)
         self.tab_health = tk.Frame(self.nb)
 
-        self.nb.add(self.tab_clean, text=" [1] CLEAN ")
-        self.nb.add(self.tab_warp, text=" [2] WARP ")
-        self.nb.add(self.tab_opt, text=" [3] OPTIMIZE ")
-        self.nb.add(self.tab_hogs, text=" [4] SPACE HOGS ")
-        self.nb.add(self.tab_unwarp, text=" [5] UNWARP ")
-        self.nb.add(self.tab_dupes, text=" [6] DUPLICATES ")
-        self.nb.add(self.tab_health, text=" [7] DRIVE CND ")
+        pages = (
+            (self.tab_clean, "CLEAN"), (self.tab_warp, "WARP"), (self.tab_opt, "OPTIMIZE"),
+            (self.tab_hogs, "SPACE HOGS"), (self.tab_unwarp, "UNWARP"),
+            (self.tab_dupes, "DUPLICATES"), (self.tab_health, "DRIVE CND"),
+        )
+        for i, (page, name) in enumerate(pages):
+            self.nb.add(page, text=name)
+            page.accent_index = i
+            btn = tk.Button(
+                self.tab_strip, command=lambda p=page: self.nb.select(p), font=("Consolas", 9, "bold"),
+                relief="flat", bd=0, pady=7, cursor="hand2",
+            )
+            btn.label = name
+            btn.pack(side="left", fill="both", expand=True, padx=(0 if i == 0 else 3, 0))
+            self.tab_buttons.append(btn)
 
         self._build_clean_tab()
         self._build_warp_tab()
@@ -239,15 +293,18 @@ class DiskSpriteApp(tk.Tk):
         self._build_dupes_tab()
         self._build_health_tab()
 
-        self.status_var = tk.StringVar(value="READY // DISKSPRITE v1.1.0 ONLINE")
+        self.status_var = tk.StringVar(value=f"READY // DISKSPRITE v{VERSION} ONLINE")
         self.status_bar = tk.Label(
             self, textvariable=self.status_var, anchor="w", font=("Consolas", 10), bd=2, relief="sunken", padx=10, pady=5
         )
-        self.status_bar.pack(fill="x", padx=10, pady=(2, 10))
+        self.status_bar.pack(side="bottom", fill="x", padx=10, pady=(2, 10), before=self.nb)
 
     def _draw_crt_banner(self):
         t = THEMES[self.current_theme.get()]
         c = self.crt_canvas
+        if t.get("retro"):
+            self._draw_retro_banner(t)
+            return
         w = max(c.winfo_width(), 900)
         h = 58
         c.delete("all")
@@ -258,7 +315,7 @@ class DiskSpriteApp(tk.Tk):
                 c.create_line(0, y, w, y, fill=t["scan"])
         c.create_text(
             16, 20, anchor="w",
-            text=">> DISKSPRITE v1.1.0 // ROBCO INDUSTRIES UNIFIED STORAGE CONSOLE",
+            text=f">> DISKSPRITE v{VERSION} // ROBCO INDUSTRIES UNIFIED STORAGE CONSOLE",
             fill=t["accent"], font=("Consolas", 13, "bold"),
         )
         c.create_text(
@@ -267,8 +324,63 @@ class DiskSpriteApp(tk.Tk):
             fill=t["fg"], font=("Consolas", 9),
         )
 
+    def _draw_retro_banner(self, t):
+        c = self.crt_canvas
+        w, h = max(c.winfo_width(), 200), 96
+        c.delete("all")
+        c.configure(bg=t["scan"], highlightbackground=t["border"])
+        cx, cy = 62, 50
+        for i in range(18):
+            a, b = math.tau * i / 18, math.tau * (i + 0.5) / 18
+            c.create_polygon(cx, cy, cx + 2200 * math.cos(a), cy + 2200 * math.sin(a),
+                             cx + 2200 * math.cos(b), cy + 2200 * math.sin(b), fill=t["sweep"], outline="")
+        coral, mustard, _, _, blue, _, rose = t["accents"]
+        if w > 760:
+            for x, y, size, color, flip in ((w - 70, 26, 34, coral, 1), (w - 150, 66, 28, mustard, -1),
+                                            (w - 232, 28, 24, rose, 1)):
+                self._boomerang(x, y, size, color, flip)
+            for x, y, size, color in ((w - 28, 70, 15, mustard), (w - 196, 72, 10, t["banner_fg"]),
+                                      (w - 112, 24, 9, t["banner_fg"]), (w - 270, 66, 12, blue)):
+                self._starburst(x, y, size, color)
+        if self.sprite_img:
+            c.create_image(cx, cy - 1, image=self.sprite_img)
+        c.create_text(122, 38, anchor="w", text="DiskSprite", fill=t["banner_fg"], font=("Yellowtail", 34))
+        c.create_text(124, 76, anchor="w", text="THE MODERN WAY TO A TIDY DRIVE", fill=t["banner_fg"],
+                      font=("Jost", 10, "bold"))
+        self._move_satellite(t)
+
+    def _boomerang(self, x, y, size, color, flip):
+        shape = ((-1, 0.55), (-0.35, -0.5), (0, -0.72), (0.35, -0.5), (1, 0.55), (0.78, 0.66), (0, -0.08), (-0.78, 0.66))
+        points = [v for px, py in shape for v in (x + px * size, y + py * size * flip)]
+        self.crt_canvas.create_polygon(points, fill=color, outline="", smooth=True)
+
+    def _starburst(self, x, y, size, color):
+        for i in range(8):
+            r = size if i % 2 == 0 else size * 0.6
+            dx, dy = r * math.cos(math.pi * i / 8), r * math.sin(math.pi * i / 8)
+            self.crt_canvas.create_line(x - dx, y - dy, x + dx, y + dy, fill=color, width=2)
+
+    def _move_satellite(self, t):
+        """A small satellite that crosses the banner's lower edge on a shallow arc."""
+        c = self.crt_canvas
+        c.delete("satellite")
+        if not self.scanlines_on.get():
+            return
+        left, right = 440, max(c.winfo_width(), 200) - 300
+        if right - left < 80:
+            return
+        x = left + (right - left) * self.orbit
+        y = 72 - 40 * math.sin(math.pi * self.orbit)
+        for dx, dy in ((-15, 5), (-15, -1), (-12, -8)):
+            c.create_line(x, y, x + dx, y + dy, fill=t["banner_fg"], width=1, tags="satellite")
+        c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=t["accents"][1], outline="", tags="satellite")
+
     def _animate_crt(self):
-        if self.scanlines_on.get():
+        t = THEMES[self.current_theme.get()]
+        if t.get("retro"):
+            self.orbit = (self.orbit + 0.006) % 1.0
+            self._move_satellite(t)
+        elif self.scanlines_on.get():
             self.sweep_y = (self.sweep_y + 2) % 58
             self._draw_crt_banner()
         self.after(90, self._animate_crt)
@@ -277,10 +389,13 @@ class DiskSpriteApp(tk.Tk):
         def wrapped():
             self.beep(880, 28)
             command()
-        return tk.Button(
+        btn = tk.Button(
             parent, text=f"[ {text} ]", command=wrapped, font=("Consolas", 9, "bold"),
             relief="ridge", bd=2, padx=8, pady=4, cursor="hand2",
         )
+        btn.label = text
+        btn.danger = text in ("PURGE SELECTED", "DELETE SELECTED")
+        return btn
 
     def _pick_dir(self, entry):
         path = filedialog.askdirectory()
@@ -672,36 +787,103 @@ class DiskSpriteApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     # ---------- Theme Engine ----------
+    def _paint_tabs(self):
+        t = THEMES[self.current_theme.get()]
+        retro, accents = t.get("retro"), t.get("accents")
+        current = self.nb.index("current")
+        for i, btn in enumerate(self.tab_buttons):
+            active = i == current
+            if retro:
+                btn.configure(text=btn.label.title().replace("Cnd", "CND"), bg=accents[i], fg=t["fg"], font=("Jost", 11, "bold" if active else "normal"),
+                              activebackground=t["panel"], activeforeground=t["fg"])
+                btn.pack_configure(pady=(0 if active else 7, 0))
+            else:
+                btn.configure(text=f"[{i + 1}] {btn.label}", bg=t["dim"] if active else t["panel"],
+                              fg=t["accent"] if active else t["fg"], font=("Consolas", 9, "bold"),
+                              activebackground=t["fg"], activeforeground=t["bg"])
+                btn.pack_configure(pady=0)
+            btn.configure(highlightbackground=t["bg"], highlightcolor=t["fg"], highlightthickness=1)
+        self.accent_bar.configure(bg=accents[current] if retro else t["border"])
+
+    def _themed_font(self, widget, retro):
+        if not hasattr(widget, "base_font"):
+            spec = tkfont.Font(font=widget.cget("font")).actual()
+            widget.base_font = (abs(spec["size"]), spec["weight"])
+        size, weight = widget.base_font
+        if not retro:
+            return ("Consolas", size, weight)
+        if widget.winfo_class() in ("Text", "Entry", "Listbox"):
+            return ("Courier Prime", size + 1, weight)
+        return ("Jost", size + 1, weight)
+
     def apply_theme(self):
         t = THEMES[self.current_theme.get()]
+        retro = t.get("retro", False)
         self.configure(bg=t["bg"])
-        self.style.configure("TNotebook", background=t["bg"], borderwidth=0)
-        self.style.configure("TNotebook.Tab", background=t["panel"], foreground=t["fg"], font=("Consolas", 9, "bold"), padding=[8, 4])
-        self.style.map("TNotebook.Tab", background=[("selected", t["dim"])], foreground=[("selected", t["accent"])])
+        self.crt_canvas.configure(height=96 if retro else 58)
+        self.style.configure("Strip.TNotebook", background=t["bg"], borderwidth=0, tabmargins=0,
+                             bordercolor=t["bg"], lightcolor=t["bg"], darkcolor=t["bg"])
+        self.style.configure("TCombobox", fieldbackground=t["panel"], background=t["dim"], foreground=t["fg"],
+                             arrowcolor=t["fg"], bordercolor=t["border"], lightcolor=t["panel"], darkcolor=t["panel"])
+        self.style.map("TCombobox", fieldbackground=[("readonly", t["panel"])], foreground=[("readonly", t["fg"])],
+                       selectbackground=[("readonly", t["panel"])], selectforeground=[("readonly", t["fg"])])
+        self.theme_menu.configure(font=("Jost", 10) if retro else ("Consolas", 9, "bold"))
+        popdown = self.tk.call("ttk::combobox::PopdownWindow", self.theme_menu)
+        self.tk.call(f"{popdown}.f.l", "configure", "-background", t["panel"], "-foreground", t["fg"],
+                     "-selectbackground", t["dim"], "-selectforeground", t["accent"])
 
-        def recolor(widget):
+        def recolor(widget, accent):
             cls = widget.winfo_class()
+            if hasattr(widget, "accent_index") and retro:
+                accent = t["accents"][widget.accent_index]
+            if cls in ("Label", "Checkbutton", "Button", "Text", "Entry", "Listbox"):
+                widget.configure(font=self._themed_font(widget, retro))
             if cls in ("Frame", "Tk"):
                 widget.configure(bg=t["bg"])
             elif cls == "Label":
                 widget.configure(bg=t["bg"], fg=t["fg"])
+                if hasattr(widget, "label"):
+                    widget.configure(text=widget.label if retro else f"[ {widget.label} ]")
             elif cls == "Checkbutton":
-                widget.configure(bg=t["bg"], fg=t["fg"], activebackground=t["panel"], activeforeground=t["accent"], selectcolor=t["panel"])
+                widget.configure(bg=t["bg"], fg=t["fg"], activebackground=t["panel"], activeforeground=t["accent"], selectcolor=t["panel"],
+                                 highlightbackground=t["bg"], highlightcolor=t["fg"])
             elif cls == "Button":
-                widget.configure(bg=t["panel"], fg=t["fg"], activeforeground=t["bg"], activebackground=t["fg"], highlightbackground=t["border"])
+                danger = retro and getattr(widget, "danger", False)
+                widget.configure(
+                    bg=t["warn"] if danger else accent, fg=t["banner_fg"] if danger else t["fg"],
+                    activebackground=t["fg"], activeforeground=t["bg"], highlightbackground=t["border"],
+                    relief="flat" if retro else "ridge", bd=0 if retro else 2,
+                )
+                if hasattr(widget, "label"):
+                    widget.configure(text=widget.label if retro else f"[ {widget.label} ]",
+                                     padx=14 if retro else 8, pady=5 if retro else 4)
             elif cls in ("Text", "Entry", "Listbox"):
-                widget.configure(bg=t["panel"], fg=t["fg"], insertbackground=t["fg"], selectbackground=t["dim"], selectforeground=t["accent"])
+                widget.configure(bg=t["panel"], fg=t["fg"], selectbackground=t["dim"], selectforeground=t["accent"],
+                                 relief="flat" if retro else "sunken", bd=0 if retro else 2,
+                                 highlightthickness=2 if retro else 0,
+                                 highlightbackground=t["dim"], highlightcolor=accent)
+                if cls != "Listbox":
+                    widget.configure(insertbackground=t["fg"])
+                if cls == "Text":
+                    widget.configure(padx=12 if retro else 1, pady=10 if retro else 1)
             for child in widget.winfo_children():
-                recolor(child)
+                if child is not self.tab_strip:
+                    recolor(child, accent)
 
-        recolor(self)
-        self.header.configure(bg=t["panel"])
+        recolor(self, t["dim"] if retro else t["panel"])
+        self.tab_strip.configure(bg=t["bg"])
+        self.header.configure(bg=t["panel"], relief="flat" if retro else "ridge")
         for w in (self.dry_chk, self.audio_chk, self.crt_chk):
-            w.configure(bg=t["panel"])
+            w.master.configure(bg=t["panel"])
+            w.configure(bg=t["panel"], highlightbackground=t["panel"])
+        self.crt_chk.configure(text="MOTION" if retro else "CRT")
         self.admin_widget.configure(bg=t["panel"], fg=t["warn"] if not is_admin() else t["fg"])
+        self.status_bar.configure(relief="flat" if retro else "sunken", bg=t["dim"] if retro else t["bg"])
+        self._paint_tabs()
         self._draw_crt_banner()
 
 
 if __name__ == "__main__":
+    load_fonts()
     app = DiskSpriteApp()
     app.mainloop()
