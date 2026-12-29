@@ -1,5 +1,5 @@
 #define MyAppName "DiskSprite"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "Kabifff"
 #define MyAppURL "https://github.com/Kabifff/disksprite"
 #define MyAppExeName "DiskSprite.exe"
