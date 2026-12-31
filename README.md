@@ -1,19 +1,74 @@
-# disksprite
-DiskSprite — A retro-futuristic Windows 11 drive manager for cleanup, NTFS program warping, drive optimization, and space-hog scanning.
+![DiskSprite — Windows 11 and Android](assets/readme-banner.svg)
+
+<p align="center">
+  <strong><a href="https://github.com/Kabifff/disksprite/releases/latest">Latest release</a></strong> &nbsp; · &nbsp;
+  <a href="#downloads">Downloads</a> &nbsp; · &nbsp;
+  <a href="#moving-and-restoring-folders-on-windows">Folder moves</a> &nbsp; · &nbsp;
+  <a href="#recovery-after-an-interruption">Recovery</a> &nbsp; · &nbsp;
+  <a href="#themes-and-artwork">Themes and artwork</a>
+</p>
+
+**DiskSprite** is a retro-futuristic drive manager for Windows 11. Find space hogs, clean up files, optimize drives and move program folders with NTFS junctions. On Android, scan for large files, junk and APKs.
+
+## Downloads
+
+| Platform | Download | Choose this if you want to… |
+| :--- | :--- | :--- |
+| Windows 11 | [Installer](https://github.com/Kabifff/disksprite/releases/latest/download/DiskSprite-Setup.exe) | Install DiskSprite on your PC. |
+| Windows 11 | [Portable app](https://github.com/Kabifff/disksprite/releases/latest/download/DiskSprite.exe) | Run DiskSprite without an installer. |
+| Android | [Android APK](https://github.com/Kabifff/disksprite/releases/latest/download/DiskSprite-Android.apk) | Check storage on your phone or tablet. |
+
+[SHA-256 checksums](https://github.com/Kabifff/disksprite/releases/latest/download/SHA256SUMS.txt) · [All releases and notes](https://github.com/Kabifff/disksprite/releases)
 
 ## Moving and restoring folders on Windows
 
-Use Python 3.12 or later. Close programs writing to either folder. DiskSprite checks the copied paths and file contents before switching. Robocopy copies data, attributes, timestamps and discretionary permissions. Owner and audit metadata are not copied. Junctions inside a tree and overlapping destinations are rejected.
+DiskSprite calls moving a folder **warping**. An NTFS junction at the original path points programs to the new location.
 
-The original folder remains as a rollback copy. Check the path shown after completion, compare any late changes and remove that backup yourself only after verification. Restoring also retains the former target. This requires room for both copies.
+> [!IMPORTANT]
+> Close programs that write to either folder and make room for **both copies**. DiskSprite keeps a rollback copy after a move or restore. If you run from source, use Python 3.12 or later.
 
-If interrupted, inspect warped_folders.pending.json next to the records file in the working directory. It lists the source, target and rollback path. Preserve all copies. If the source is missing during a forward move, rename the rollback folder back to its original name. For an interrupted restore, the target still holds the files and the temporary junction has the rollback name plus .junction. Reconcile the junction and warped_folders.json before archiving the pending file. Do not delete a folder through its junction.
+### What happens during a move
 
+1. **Check the paths.** DiskSprite rejects overlapping destinations and junctions inside the folder tree.
+2. **Copy the folder.** Robocopy preserves data, attributes, timestamps and discretionary permissions. It skips owner and audit metadata.
+3. **Verify the copy.** DiskSprite checks the copied paths and file contents before switching to the new location.
 
-## Look and icon
+### After a move or restore
 
-The default "Atomic Age" theme uses dusty 1950s colors on Windows and Android. The terminal themes are still in the theme menu.
+A move keeps the original folder as a rollback copy. A restore keeps the former target. Check the path DiskSprite shows when the operation finishes, compare any late changes and verify the files before you manually remove the backup.
 
-`python make_icon.py` redraws the icon and exports every Windows and Android size. It needs Pillow and rsvg-convert.
+## Recovery after an interruption
 
-Bundled fonts: Jost and Courier Prime (SIL Open Font License), Yellowtail (Apache License 2.0). The licenses are in `assets/fonts`.
+> [!WARNING]
+> **Preserve all copies. Never delete a folder through its junction.**
+
+Open `warped_folders.pending.json` next to `warped_folders.json` in the working directory. The pending file lists the source, target and rollback paths.
+
+| Interrupted operation | What to check |
+| :--- | :--- |
+| **Forward move** | If the source is missing, rename the rollback folder back to the original source name. |
+| **Restore** | The target still holds the files. Look for the temporary junction under the rollback name with `.junction` appended. |
+
+Reconcile the junction with the records in `warped_folders.json` before archiving the pending file.
+
+## Themes and artwork
+
+<img src="assets/icon.png" align="right" width="96" alt="DiskSprite’s ringed planet mascot">
+
+The default **Atomic Age** theme brings dusty 1950s colors to Windows and Android. Prefer the terminal look? The original terminal themes are still in the theme menu.
+
+To redraw the [mascot](assets/icon.svg) and export every Windows and Android icon size, install Pillow and `rsvg-convert` (librsvg), then run [the icon generator](make_icon.py) from the repository root.
+
+```bash
+python make_icon.py
+```
+
+### Bundled fonts
+
+| Typeface | License |
+| :--- | :--- |
+| Jost | [SIL Open Font License](assets/fonts/Jost-OFL.txt) |
+| Courier Prime | [SIL Open Font License](assets/fonts/CourierPrime-OFL.txt) |
+| Yellowtail | [Apache License 2.0](assets/fonts/Yellowtail-LICENSE.txt) |
+
+[Project license](LICENSE) · [Font files and licenses](assets/fonts)
