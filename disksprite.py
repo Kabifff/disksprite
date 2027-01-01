@@ -1,9 +1,20 @@
 import ctypes
 from folder_move import transfer
+from space_tree import (
+    SpaceNode,
+    deduplicate_nested_paths,
+    delete_paths,
+    format_tree_report,
+    is_critical_system_path,
+    is_drive_root,
+    list_available_drives,
+    scan_tree,
+)
 import hashlib
 import json
 import math
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -148,6 +159,18 @@ class DiskSpriteApp(tk.Tk):
 
         self.warp_records = self._load_warp_db()
         self.dupe_paths = []
+        self.hogs_root: SpaceNode | None = None
+        self.hogs_iid_to_node: dict[str, SpaceNode] = {}
+        self.hogs_node_to_iid: dict[int, str] = {}
+        self.hogs_more_nodes: dict[str, tuple[SpaceNode, int]] = {}
+        self.hogs_populated: set[str] = set()
+        self.hogs_cancel_event: threading.Event | None = None
+        self.hogs_expand_job: str | None = None
+        self.hogs_drives: list[tuple[str, Path, int, int]] = []
+        self.hogs_scan_id = 0
+        self.hogs_auto_expand = tk.BooleanVar(value=True)
+        self.hogs_queue: queue.Queue = queue.Queue()
+        self.hogs_poll_job: str | None = None
         self._build_ui()
         self.apply_theme()
         self._animate_crt()
@@ -590,45 +613,699 @@ class DiskSpriteApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     # ---------- Tab 4: SPACE HOGS ----------
-    def _build_hogs_tab(self):
-        top = tk.Frame(self.tab_hogs, padx=12, pady=10)
-        top.pack(fill="x")
-        self.hogs_dir = tk.Entry(top, width=48, font=("Consolas", 10))
-        self.hogs_dir.insert(0, str(Path.home()))
-        self.hogs_dir.pack(side="left", padx=(0, 8))
-        self._make_btn(top, "BROWSE", lambda: self._pick_dir(self.hogs_dir)).pack(side="left", padx=4)
-        self._make_btn(top, "SCAN TOP FOLDERS", self.scan_hogs).pack(side="left", padx=4)
-        self._make_btn(top, "EXPORT LOG", lambda: self._export_text(self.hogs_log.get("1.0", "end"), "SpaceHogs")).pack(side="right", padx=4)
+    HOGS_CHILD_BATCH = 250
+    HOGS_MORE_BATCH = 500
 
-        self.hogs_log = tk.Text(self.tab_hogs, font=("Consolas", 10), bd=2, relief="sunken")
-        self.hogs_log.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+    def _build_hogs_tab(self):
+        drive_bar = tk.Frame(self.tab_hogs)
+        drive_bar.pack(fill="x", padx=12, pady=(10, 4))
+        tk.Label(drive_bar, text="DRIVE:", font=("Consolas", 10, "bold")).pack(side="left", padx=(0, 6))
+        self.hogs_drive_var = tk.StringVar()
+        self.hogs_drive_combo = ttk.Combobox(
+            drive_bar, textvariable=self.hogs_drive_var, state="readonly", width=36, font=("Consolas", 9, "bold")
+        )
+        self.hogs_drive_combo.pack(side="left", padx=(0, 6))
+        self._make_btn(drive_bar, "SCAN WHOLE DRIVE", self.scan_whole_drive).pack(side="left", padx=4)
+        self.hogs_expand_chk = tk.Checkbutton(
+            drive_bar, text="Expand all folders", variable=self.hogs_auto_expand, font=("Consolas", 9, "bold")
+        )
+        self.hogs_expand_chk.pack(side="left", padx=(8, 4))
+        self.hogs_stop_btn = self._make_btn(drive_bar, "STOP", self.stop_hogs_operation)
+        self.hogs_stop_btn.configure(state="disabled")
+        self.hogs_stop_btn.pack(side="right", padx=4)
+
+        path_bar = tk.Frame(self.tab_hogs)
+        path_bar.pack(fill="x", padx=12, pady=4)
+        tk.Label(path_bar, text="FOLDER:", font=("Consolas", 10, "bold")).pack(side="left", padx=(0, 6))
+        self.hogs_dir = tk.Entry(path_bar, width=48, font=("Consolas", 10))
+        self.hogs_dir.insert(0, str(Path.home()))
+        self.hogs_dir.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._make_btn(path_bar, "BROWSE", lambda: self._pick_dir(self.hogs_dir)).pack(side="left", padx=4)
+        self._make_btn(path_bar, "SCAN FOLDER", self.scan_hogs).pack(side="left", padx=4)
+        self._make_btn(path_bar, "EXPORT LOG", self.export_hogs_report).pack(side="right", padx=4)
+
+        act_bar = tk.Frame(self.tab_hogs)
+        act_bar.pack(fill="x", padx=12, pady=(2, 6))
+        self._make_btn(act_bar, "EXPAND ALL", self.expand_all_hogs).pack(side="left", padx=(0, 4))
+        self._make_btn(act_bar, "COLLAPSE ALL", self.collapse_all_hogs).pack(side="left", padx=4)
+        self._make_btn(act_bar, "RESCAN FOLDER", self.rescan_selected_hogs).pack(side="left", padx=4)
+        self._make_btn(act_bar, "OPEN EXPLORER", self.open_selected_hogs_in_explorer).pack(side="left", padx=4)
+        self._make_btn(act_bar, "DELETE SELECTED", self.delete_selected_hogs).pack(side="right", padx=4)
+
+        tree_wrap = tk.Frame(self.tab_hogs)
+        tree_wrap.pack(fill="both", expand=True, padx=12)
+
+        self.hogs_tree = ttk.Treeview(
+            tree_wrap,
+            columns=("size", "share", "items", "type"),
+            selectmode="extended",
+            style="Hogs.Treeview",
+        )
+        self.hogs_tree.heading("#0", text="FOLDER / FILE TREE", anchor="w")
+        self.hogs_tree.heading("size", text="SIZE", anchor="e")
+        self.hogs_tree.heading("share", text="SHARE OF SCAN", anchor="w")
+        self.hogs_tree.heading("items", text="ITEMS", anchor="e")
+        self.hogs_tree.heading("type", text="TYPE", anchor="w")
+
+        self.hogs_tree.column("#0", width=410, minwidth=220, stretch=True, anchor="w")
+        self.hogs_tree.column("size", width=110, minwidth=85, stretch=False, anchor="e")
+        self.hogs_tree.column("share", width=165, minwidth=125, stretch=False, anchor="w")
+        self.hogs_tree.column("items", width=105, minwidth=80, stretch=False, anchor="e")
+        self.hogs_tree.column("type", width=105, minwidth=75, stretch=False, anchor="w")
+
+        yscroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.hogs_tree.yview, style="Hogs.Vertical.TScrollbar")
+        xscroll = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.hogs_tree.xview, style="Hogs.Horizontal.TScrollbar")
+        self.hogs_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+
+        self.hogs_tree.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
+
+        self.hogs_tree.bind("<<TreeviewOpen>>", self._on_hogs_open)
+        self.hogs_tree.bind("<<TreeviewSelect>>", self._on_hogs_select)
+        self.hogs_tree.bind("<Double-1>", self._on_hogs_double_click)
+        self.hogs_tree.bind("<Delete>", lambda e: self.delete_selected_hogs())
+        self.hogs_tree.bind("<Button-3>", self._on_hogs_right_click)
+
+        self.hogs_menu = tk.Menu(self, tearoff=0)
+        self.hogs_menu.add_command(label="Expand Subtree", command=self.expand_selected_subtree)
+        self.hogs_menu.add_command(label="Collapse Subtree", command=self.collapse_selected_subtree)
+        self.hogs_menu.add_separator()
+        self.hogs_menu.add_command(label="Rescan This Folder", command=self.rescan_selected_hogs)
+        self.hogs_menu.add_command(label="Open in Explorer", command=self.open_selected_hogs_in_explorer)
+        self.hogs_menu.add_separator()
+        self.hogs_menu.add_command(label="Delete Selected", command=self.delete_selected_hogs)
+
+        info_bar = tk.Frame(self.tab_hogs)
+        info_bar.pack(fill="x", padx=12, pady=(6, 10))
+        self.hogs_summary_var = tk.StringVar(
+            value="Select a drive or folder and click SCAN WHOLE DRIVE or SCAN FOLDER to analyze the folder tree."
+        )
+        self.hogs_detail_var = tk.StringVar(
+            value="Tip: Click folder arrows to drill down, use EXPAND ALL to open every folder, or select items and press DELETE."
+        )
+        self.hogs_summary_lbl = tk.Label(info_bar, textvariable=self.hogs_summary_var, anchor="w", font=("Consolas", 9, "bold"))
+        self.hogs_summary_lbl.pack(fill="x")
+        self.hogs_detail_lbl = tk.Label(info_bar, textvariable=self.hogs_detail_var, anchor="w", font=("Consolas", 9))
+        self.hogs_detail_lbl.pack(fill="x", pady=(2, 0))
+
+        self._refresh_hogs_drives()
+
+    def _refresh_hogs_drives(self):
+        prev_label = self.hogs_drive_var.get()
+        self.hogs_drives = list_available_drives()
+        labels = [label for label, _, _, _ in self.hogs_drives]
+        self.hogs_drive_combo["values"] = labels
+        if labels:
+            prev_root = prev_label.split()[0] if prev_label else ""
+            match = next((lbl for lbl in labels if lbl.startswith(prev_root)), labels[0]) if prev_root else labels[0]
+            self.hogs_drive_var.set(match)
+
+    def _selected_drive_root(self) -> Path | None:
+        idx = self.hogs_drive_combo.current()
+        if 0 <= idx < len(self.hogs_drives):
+            return self.hogs_drives[idx][1]
+        if self.hogs_drives:
+            return self.hogs_drives[0][1]
+        return None
+
+    def _format_share_cell(self, size_bytes: int, total_bytes: int) -> str:
+        pct = (size_bytes / total_bytes * 100.0) if total_bytes > 0 else 0.0
+        filled = max(0, min(10, int(round(pct / 10.0))))
+        if size_bytes > 0 and filled == 0:
+            filled = 1
+        bar = "█" * filled + "░" * (10 - filled)
+        return f"{bar} {pct:5.1f}%"
+
+    def _format_node_row(self, node: SpaceNode) -> tuple[str, tuple[str, str, str, str]]:
+        total = self.hogs_root.size_bytes if self.hogs_root is not None else node.size_bytes
+        if node.is_link:
+            prefix = "[LINK] "
+            kind = "Link/Junction"
+            items = "—"
+        elif node.is_dir:
+            prefix = "[DIR] "
+            kind = "Folder"
+            total_items = node.file_count + node.dir_count
+            items = f"{total_items:,}"
+        else:
+            prefix = "      "
+            ext = node.path.suffix.lower()
+            kind = f"File ({ext})" if ext else "File"
+            items = "1"
+        text = f"{prefix}{node.name}"
+        values = (
+            format_bytes(node.size_bytes).strip(),
+            self._format_share_cell(node.size_bytes, total),
+            items,
+            kind,
+        )
+        return text, values
+
+    def _clear_hogs_tree(self):
+        self._cancel_hogs_expand()
+        for iid in self.hogs_tree.get_children(""):
+            self.hogs_tree.delete(iid)
+        self.hogs_iid_to_node.clear()
+        self.hogs_node_to_iid.clear()
+        self.hogs_more_nodes.clear()
+        self.hogs_populated.clear()
+
+    def _insert_hogs_node(self, parent_iid: str, node: SpaceNode, index: int | str = "end") -> str:
+        text, values = self._format_node_row(node)
+        iid = self.hogs_tree.insert(parent_iid, index, text=text, values=values, open=False)
+        self.hogs_iid_to_node[iid] = node
+        self.hogs_node_to_iid[id(node)] = iid
+        if node.is_dir and node.children:
+            self.hogs_tree.insert(iid, "end", text="Loading...")
+        return iid
+
+    def _populate_hogs_children(self, parent_iid: str, node: SpaceNode, start: int = 0, limit: int | None = None):
+        if start == 0:
+            if parent_iid in self.hogs_populated:
+                return
+            for child_iid in self.hogs_tree.get_children(parent_iid):
+                self._forget_hogs_subtree(child_iid)
+                self.hogs_tree.delete(child_iid)
+            self.hogs_populated.add(parent_iid)
+
+        batch = limit if limit is not None else self.HOGS_CHILD_BATCH
+        end = min(len(node.children), start + batch)
+        for child in node.children[start:end]:
+            self._insert_hogs_node(parent_iid, child)
+
+        remaining = len(node.children) - end
+        if remaining > 0:
+            more_iid = self.hogs_tree.insert(
+                parent_iid,
+                "end",
+                text=f"[+ Show {min(remaining, self.HOGS_MORE_BATCH):,} more of {remaining:,} remaining items...]",
+                values=("", "", f"{remaining:,}", "More"),
+            )
+            self.hogs_more_nodes[more_iid] = (node, end)
+
+    def _forget_hogs_subtree(self, iid: str):
+        for child_iid in self.hogs_tree.get_children(iid):
+            self._forget_hogs_subtree(child_iid)
+        node = self.hogs_iid_to_node.pop(iid, None)
+        if node is not None:
+            self.hogs_node_to_iid.pop(id(node), None)
+        self.hogs_more_nodes.pop(iid, None)
+        self.hogs_populated.discard(iid)
+
+    def _on_hogs_open(self, _event=None):
+        iid = self.hogs_tree.focus()
+        if not iid or iid in self.hogs_populated:
+            return
+        node = self.hogs_iid_to_node.get(iid)
+        if node is not None and node.is_dir:
+            self._populate_hogs_children(iid, node)
+
+    def _load_more_hogs_row(self, more_iid: str):
+        info = self.hogs_more_nodes.pop(more_iid, None)
+        if info is None:
+            return
+        parent_node, offset = info
+        parent_iid = self.hogs_tree.parent(more_iid)
+        self.hogs_tree.delete(more_iid)
+        self._populate_hogs_children(parent_iid, parent_node, start=offset, limit=self.HOGS_MORE_BATCH)
+
+    def _on_hogs_double_click(self, _event=None):
+        iid = self.hogs_tree.focus()
+        if iid in self.hogs_more_nodes:
+            self._load_more_hogs_row(iid)
+            return "break"
+
+    def _on_hogs_select(self, _event=None):
+        sel = self.hogs_tree.selection()
+        if len(sel) == 1 and sel[0] in self.hogs_more_nodes:
+            self._load_more_hogs_row(sel[0])
+            return
+        nodes = [self.hogs_iid_to_node[i] for i in sel if i in self.hogs_iid_to_node]
+        if not nodes:
+            self.hogs_detail_var.set("No item selected.")
+            return
+        root_total = self.hogs_root.size_bytes if self.hogs_root is not None else 0
+        if len(nodes) == 1:
+            n = nodes[0]
+            pct_root = (n.size_bytes / root_total * 100.0) if root_total > 0 else 0.0
+            if n.is_dir:
+                extra = f" | {n.dir_count:,} folders, {n.file_count:,} files"
+                if n.error_count:
+                    extra += f" ({n.error_count:,} skipped)"
+            elif n.is_link:
+                extra = " | Symbolic link / junction (target not traversed)"
+            else:
+                extra = ""
+            self.hogs_detail_var.set(
+                f"SELECTED: {n.path}  —  {format_bytes(n.size_bytes).strip()} ({pct_root:.1f}% of scan){extra}"
+            )
+        else:
+            unique_paths = set(deduplicate_nested_paths([n.path for n in nodes]))
+            top_nodes = [n for n in nodes if n.path in unique_paths]
+            total_sel = sum(n.size_bytes for n in top_nodes)
+            pct_root = (total_sel / root_total * 100.0) if root_total > 0 else 0.0
+            self.hogs_detail_var.set(
+                f"SELECTED: {len(top_nodes)} item(s)  —  {format_bytes(total_sel).strip()} ({pct_root:.1f}% of scan)"
+            )
+
+    def _on_hogs_right_click(self, event):
+        iid = self.hogs_tree.identify_row(event.y)
+        if not iid or iid in self.hogs_more_nodes:
+            return
+        if iid not in self.hogs_tree.selection():
+            self.hogs_tree.selection_set(iid)
+            self.hogs_tree.focus(iid)
+        try:
+            self.hogs_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.hogs_menu.grab_release()
+
+    def scan_whole_drive(self):
+        drive = self._selected_drive_root()
+        if drive is None or not drive.exists():
+            messagebox.showerror("DRIVE ERROR", "No valid drive selected.")
+            return
+        self.hogs_dir.delete(0, "end")
+        self.hogs_dir.insert(0, str(drive))
+        self._start_hogs_scan(drive, expand_all=self.hogs_auto_expand.get())
 
     def scan_hogs(self):
-        root = Path(self.hogs_dir.get().strip())
-        if not root.exists():
+        raw = self.hogs_dir.get().strip()
+        if not raw:
             return
-        self.hogs_log.delete("1.0", "end")
-        self.hogs_log.insert("end", f">> ANALYZING {root}...\n")
+        root = Path(raw)
+        if not root.exists():
+            messagebox.showerror("SCAN ERROR", f"Folder or drive not found:\n{root}")
+            return
+        self._start_hogs_scan(root, expand_all=self.hogs_auto_expand.get())
 
-        def worker():
-            sizes = []
-            for entry in root.iterdir():
-                if entry.is_dir():
-                    total = 0
-                    for r, _, files in os.walk(entry):
-                        for f in files:
-                            try:
-                                total += (Path(r) / f).stat().st_size
-                            except Exception:
-                                pass
-                    sizes.append((total, entry.name))
-            sizes.sort(reverse=True)
-            for sz, name in sizes[:25]:
-                self.hogs_log.insert("end", f"{format_bytes(sz)}  |  {name}\n")
-            self.status_var.set("SPACE HOGS SCAN COMPLETE")
+    def stop_hogs_operation(self):
+        if self.hogs_cancel_event is not None:
+            self.hogs_cancel_event.set()
+            self.status_var.set("STOPPING SPACE HOGS SCAN...")
+        if self.hogs_expand_job is not None:
+            self._cancel_hogs_expand()
+            self.status_var.set("FOLDER EXPANSION STOPPED")
+            self.hogs_stop_btn.configure(state="disabled")
+
+    def _ensure_hogs_poller(self):
+        if self.hogs_poll_job is not None:
+            return
+
+        def drain():
+            self.hogs_poll_job = None
+            keep_polling = self.hogs_cancel_event is not None
+            try:
+                while True:
+                    callback = self.hogs_queue.get_nowait()
+                    callback()
+            except queue.Empty:
+                pass
+            if keep_polling or not self.hogs_queue.empty():
+                self.hogs_poll_job = self.after(25, drain)
+
+        self.hogs_poll_job = self.after(25, drain)
+
+    def _start_hogs_scan(self, root: Path, expand_all: bool = False):
+        if self.hogs_cancel_event is not None:
+            self.hogs_cancel_event.set()
+        self._clear_hogs_tree()
+        self.hogs_root = None
+
+        self.hogs_scan_id += 1
+        scan_id = self.hogs_scan_id
+        cancel_event = threading.Event()
+        self.hogs_cancel_event = cancel_event
+        self.hogs_stop_btn.configure(state="normal")
+        self.hogs_summary_var.set(f"Scanning {root} ...")
+        self.hogs_detail_var.set("Traversing directories (symlinks & NTFS junctions are not followed)...")
+        self.status_var.set(f"SCANNING {root}...")
+        self._ensure_hogs_poller()
+
+        def on_progress(dirs: int, files: int, total_bytes: int, current: str):
+            def update():
+                if scan_id != self.hogs_scan_id:
+                    return
+                short = current if len(current) <= 72 else "..." + current[-69:]
+                self.hogs_summary_var.set(
+                    f"SCANNING {root}  |  {dirs:,} folders  |  {files:,} files  |  {format_bytes(total_bytes).strip()}"
+                )
+                self.hogs_detail_var.set(f"Current: {short}")
+                self.status_var.set(f"SCANNING: {dirs:,} folders, {files:,} files ({format_bytes(total_bytes).strip()})")
+
+            self.hogs_queue.put(update)
+
+        def finish(result, err):
+            if scan_id != self.hogs_scan_id:
+                return
+            self.hogs_cancel_event = None
+            if err is not None:
+                self.hogs_stop_btn.configure(state="disabled")
+                self.hogs_summary_var.set(f"Scan failed: {err}")
+                self.status_var.set("SPACE HOGS SCAN FAILED")
+                messagebox.showerror("SCAN ERROR", str(err))
+                return
+
+            self.hogs_root = result.root
+            root_iid = self._insert_hogs_node("", result.root)
+            if result.root.is_dir:
+                self._populate_hogs_children(root_iid, result.root)
+                self.hogs_tree.item(root_iid, open=True)
+            self.hogs_tree.selection_set(root_iid)
+            self.hogs_tree.focus(root_iid)
+            self._update_hogs_summary(result.elapsed_sec, result.cancelled)
+            self._on_hogs_select()
+            self._refresh_hogs_drives()
             self.beep(1100, 60)
 
+            if expand_all and result.root.is_dir and not result.cancelled:
+                self._expand_tree_from([root_iid])
+            else:
+                self.hogs_stop_btn.configure(state="disabled")
+
+        def worker():
+            try:
+                res = scan_tree(root, cancel_event=cancel_event, progress_cb=on_progress)
+                self.hogs_queue.put(lambda r=res: finish(r, None))
+            except Exception as exc:
+                self.hogs_queue.put(lambda e=exc: finish(None, e))
+
         threading.Thread(target=worker, daemon=True).start()
+
+    def _update_hogs_summary(self, elapsed_sec: float | None = None, cancelled: bool = False):
+        if self.hogs_root is None:
+            self.hogs_summary_var.set("No active scan.")
+            return
+        r = self.hogs_root
+        prefix = "PARTIAL SCAN (STOPPED)" if cancelled else "SCAN COMPLETE"
+        timing = f" in {elapsed_sec:.1f}s" if elapsed_sec is not None else ""
+        skipped = f"  |  {r.error_count:,} skipped" if r.error_count else ""
+        self.hogs_summary_var.set(
+            f"{prefix}{timing}: {r.path}  —  {format_bytes(r.size_bytes).strip()}  |  "
+            f"{r.dir_count:,} folders  |  {r.file_count:,} files{skipped}"
+        )
+        self.status_var.set(f"{prefix}: {r.path} ({format_bytes(r.size_bytes).strip()})")
+
+    def _cancel_hogs_expand(self):
+        if self.hogs_expand_job is not None:
+            try:
+                self.after_cancel(self.hogs_expand_job)
+            except Exception:
+                pass
+            self.hogs_expand_job = None
+
+    def _expand_tree_from(self, start_iids: list[str]):
+        self._cancel_hogs_expand()
+        queue_iids = list(start_iids)
+        expanded_count = 0
+        self.hogs_stop_btn.configure(state="normal")
+
+        def step():
+            nonlocal expanded_count
+            self.hogs_expand_job = None
+            batch = 40
+            while queue_iids and batch > 0:
+                iid = queue_iids.pop(0)
+                if not self.hogs_tree.exists(iid):
+                    continue
+                node = self.hogs_iid_to_node.get(iid)
+                if node is None or not node.is_dir:
+                    continue
+                if iid not in self.hogs_populated:
+                    self._populate_hogs_children(iid, node)
+                self.hogs_tree.item(iid, open=True)
+                expanded_count += 1
+                batch -= 1
+                for child_iid in self.hogs_tree.get_children(iid):
+                    child_node = self.hogs_iid_to_node.get(child_iid)
+                    if child_node is not None and child_node.is_dir and child_node.children:
+                        queue_iids.append(child_iid)
+
+            if queue_iids:
+                self.status_var.set(f"EXPANDING FOLDERS: {expanded_count:,} open ({len(queue_iids):,} queued)...")
+                self.hogs_expand_job = self.after(5, step)
+            else:
+                self.hogs_stop_btn.configure(state="disabled")
+                self.status_var.set(f"EXPANDED {expanded_count:,} FOLDER(S)")
+                self.beep(1040, 40)
+
+        self.hogs_expand_job = self.after(1, step)
+
+    def expand_all_hogs(self):
+        roots = list(self.hogs_tree.get_children(""))
+        if not roots:
+            return
+        self._expand_tree_from(roots)
+
+    def expand_selected_subtree(self):
+        sel = [i for i in self.hogs_tree.selection() if i in self.hogs_iid_to_node]
+        if sel:
+            self._expand_tree_from(sel)
+
+    def collapse_all_hogs(self):
+        self._cancel_hogs_expand()
+        self.hogs_stop_btn.configure(state="disabled")
+
+        def collapse(iid: str, keep_open: bool = False):
+            for child in self.hogs_tree.get_children(iid):
+                collapse(child, False)
+            self.hogs_tree.item(iid, open=keep_open)
+
+        for root_iid in self.hogs_tree.get_children(""):
+            collapse(root_iid, keep_open=True)
+        self.status_var.set("COLLAPSED FOLDER TREE")
+
+    def collapse_selected_subtree(self):
+        self._cancel_hogs_expand()
+
+        def collapse(iid: str):
+            for child in self.hogs_tree.get_children(iid):
+                collapse(child)
+            self.hogs_tree.item(iid, open=False)
+
+        for iid in self.hogs_tree.selection():
+            if self.hogs_tree.exists(iid):
+                collapse(iid)
+
+    def _refresh_hogs_ancestors_and_shares(self, start_node: SpaceNode | None):
+        """Refresh Treeview display values for all visible nodes after sizes change."""
+        cur = start_node
+        while cur is not None:
+            iid = self.hogs_node_to_iid.get(id(cur))
+            if iid and self.hogs_tree.exists(iid):
+                text, values = self._format_node_row(cur)
+                self.hogs_tree.item(iid, text=text, values=values)
+                # Keep displayed children sorted by updated size descending.
+                if iid in self.hogs_populated:
+                    pos = 0
+                    for child in cur.children:
+                        child_iid = self.hogs_node_to_iid.get(id(child))
+                        if child_iid and self.hogs_tree.exists(child_iid):
+                            self.hogs_tree.move(child_iid, iid, pos)
+                            pos += 1
+            cur = cur.parent
+
+        # Update % share column for every currently rendered node since root total changed.
+        total = self.hogs_root.size_bytes if self.hogs_root is not None else 0
+        for iid, node in list(self.hogs_iid_to_node.items()):
+            if self.hogs_tree.exists(iid):
+                self.hogs_tree.set(iid, "share", self._format_share_cell(node.size_bytes, total))
+
+    def rescan_selected_hogs(self):
+        if self.hogs_root is None:
+            return
+        sel = [i for i in self.hogs_tree.selection() if i in self.hogs_iid_to_node]
+        target_node = self.hogs_iid_to_node[sel[0]] if sel else self.hogs_root
+        if not target_node.is_dir and target_node.parent is not None:
+            target_node = target_node.parent
+        if target_node is self.hogs_root:
+            self._start_hogs_scan(self.hogs_root.path, expand_all=False)
+            return
+
+        target_path = target_node.path
+        target_iid = self.hogs_node_to_iid.get(id(target_node))
+        scan_id = self.hogs_scan_id
+        self.status_var.set(f"RESCANNING {target_path}...")
+
+        def finish(res, err):
+            if scan_id != self.hogs_scan_id or self.hogs_root is None:
+                return
+            if err is not None:
+                messagebox.showerror("RESCAN ERROR", str(err))
+                return
+            parent = target_node.parent
+            was_open = bool(target_iid and self.hogs_tree.exists(target_iid) and self.hogs_tree.item(target_iid, "open"))
+            self.hogs_root.replace_node(target_node, res.root)
+            if target_iid and self.hogs_tree.exists(target_iid):
+                parent_iid = self.hogs_tree.parent(target_iid)
+                idx = self.hogs_tree.index(target_iid)
+                self._forget_hogs_subtree(target_iid)
+                self.hogs_tree.delete(target_iid)
+                new_iid = self._insert_hogs_node(parent_iid, res.root, index=idx)
+                if was_open and res.root.is_dir:
+                    self._populate_hogs_children(new_iid, res.root)
+                    self.hogs_tree.item(new_iid, open=True)
+                self.hogs_tree.selection_set(new_iid)
+                self.hogs_tree.focus(new_iid)
+            self._refresh_hogs_ancestors_and_shares(parent)
+            self._update_hogs_summary(res.elapsed_sec, False)
+            self._on_hogs_select()
+            self.beep(1100, 60)
+
+        done_flag = threading.Event()
+        self.hogs_cancel_event = done_flag
+        self._ensure_hogs_poller()
+
+        def worker():
+            try:
+                res = scan_tree(target_path)
+                self.hogs_queue.put(lambda r=res: (setattr(self, "hogs_cancel_event", None), finish(r, None)))
+            except Exception as exc:
+                self.hogs_queue.put(lambda e=exc: (setattr(self, "hogs_cancel_event", None), finish(None, e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_selected_hogs_in_explorer(self):
+        sel = [i for i in self.hogs_tree.selection() if i in self.hogs_iid_to_node]
+        if not sel:
+            return
+        target = self.hogs_iid_to_node[sel[0]].path
+        if not target.exists():
+            messagebox.showwarning("NOT FOUND", f"Path no longer exists:\n{target}")
+            return
+        try:
+            if sys.platform == "win32":
+                if target.is_dir():
+                    os.startfile(str(target))
+                else:
+                    subprocess.Popen(["explorer", "/select,", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target if target.is_dir() else target.parent)])
+        except Exception as exc:
+            messagebox.showerror("OPEN ERROR", str(exc))
+
+    def delete_selected_hogs(self):
+        sel = [i for i in self.hogs_tree.selection() if i in self.hogs_iid_to_node]
+        if not sel:
+            return
+        selected_nodes = [self.hogs_iid_to_node[i] for i in sel]
+        unique_paths = deduplicate_nested_paths([n.path for n in selected_nodes])
+        path_to_node = {n.path: n for n in selected_nodes}
+        targets = [path_to_node[p] for p in unique_paths if p in path_to_node]
+
+        for node in targets:
+            if is_drive_root(node.path):
+                messagebox.showerror("PROTECTED DRIVE ROOT", f"Refusing to delete drive root:\n{node.path}")
+                return
+
+        total_bytes = sum(n.size_bytes for n in targets)
+        total_dirs = sum((1 + n.dir_count) for n in targets if n.is_dir)
+        total_files = sum(n.file_count for n in targets)
+
+        if self.dry_run.get():
+            msg = (
+                f"[DRY RUN] WOULD DELETE {len(targets)} item(s) "
+                f"({total_dirs:,} folders, {total_files:,} files, {format_bytes(total_bytes).strip()})"
+            )
+            self.status_var.set(msg)
+            self.hogs_detail_var.set(msg)
+            return
+
+        preview_lines = [f"• {n.path} ({format_bytes(n.size_bytes).strip()})" for n in targets[:6]]
+        if len(targets) > 6:
+            preview_lines.append(f"... and {len(targets) - 6} more item(s)")
+        critical_hits = [n.path for n in targets if is_critical_system_path(n.path)]
+        warning = (
+            "\n\nWARNING: Selection includes a critical system directory! Deleting it may break your OS."
+            if critical_hits
+            else ""
+        )
+        prompt = (
+            f"Permanently delete {len(targets)} selected item(s)?\n"
+            f"Folders: {total_dirs:,}  |  Files: {total_files:,}  |  Size: {format_bytes(total_bytes).strip()}\n\n"
+            + "\n".join(preview_lines)
+            + warning
+        )
+        if not messagebox.askyesno("CONFIRM PERMANENT DELETE", prompt, icon="warning"):
+            return
+
+        self.status_var.set(f"DELETING {len(targets)} ITEM(S)...")
+        scan_id = self.hogs_scan_id
+
+        def finish(report):
+            if scan_id != self.hogs_scan_id:
+                return
+            freed = 0
+            affected_parents: list[SpaceNode] = []
+            deleted_set = set(report.deleted)
+            for node in targets:
+                if node.path not in deleted_set:
+                    continue
+                freed += node.size_bytes
+                iid = self.hogs_node_to_iid.get(id(node))
+                if node is self.hogs_root:
+                    self._clear_hogs_tree()
+                    self.hogs_root = None
+                else:
+                    if node.parent is not None:
+                        affected_parents.append(node.parent)
+                    if self.hogs_root is not None:
+                        self.hogs_root.remove_node(node)
+                    if iid and self.hogs_tree.exists(iid):
+                        self._forget_hogs_subtree(iid)
+                        self.hogs_tree.delete(iid)
+
+            for parent in affected_parents:
+                for more_iid, (m_node, m_offset) in list(self.hogs_more_nodes.items()):
+                    if m_node is parent and self.hogs_tree.exists(more_iid):
+                        new_offset = max(0, m_offset - 1)
+                        remaining = len(parent.children) - new_offset
+                        if remaining <= 0:
+                            self.hogs_more_nodes.pop(more_iid, None)
+                            self.hogs_tree.delete(more_iid)
+                        else:
+                            self.hogs_more_nodes[more_iid] = (parent, new_offset)
+                            self.hogs_tree.item(
+                                more_iid,
+                                text=f"[+ Show {min(remaining, self.HOGS_MORE_BATCH):,} more of {remaining:,} remaining items...]",
+                                values=("", "", f"{remaining:,}", "More"),
+                            )
+            seen_parents = set()
+            for parent in affected_parents:
+                if id(parent) not in seen_parents:
+                    seen_parents.add(id(parent))
+                    self._refresh_hogs_ancestors_and_shares(parent)
+            self._update_hogs_summary()
+            self._on_hogs_select()
+            self._refresh_hogs_drives()
+            self.beep(1100, 60)
+
+            summary = f"DELETED {len(report.deleted)} ITEM(S) — FREED {format_bytes(freed).strip()}"
+            if report.failed:
+                summary += f" ({len(report.failed)} failed)"
+                err_lines = "\n".join(f"• {p}: {e}" for p, e in report.failed[:8])
+                messagebox.showwarning("PARTIAL DELETE", f"Some items could not be deleted:\n\n{err_lines}")
+            self.status_var.set(summary)
+            self.hogs_detail_var.set(summary)
+
+        done_flag = threading.Event()
+        self.hogs_cancel_event = done_flag
+        self._ensure_hogs_poller()
+
+        def worker():
+            report = delete_paths([n.path for n in targets], dry_run=False)
+            self.hogs_queue.put(lambda rep=report: (setattr(self, "hogs_cancel_event", None), finish(rep)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def export_hogs_report(self):
+        if self.hogs_root is None:
+            messagebox.showinfo("EXPORT LOG", "Run a Space Hogs scan first.")
+            return
+        self._export_text(format_tree_report(self.hogs_root, max_depth=6), "SpaceHogs")
 
     # ---------- Tab 5: UNWARP ----------
     def _build_unwarp_tab(self):
@@ -828,9 +1505,57 @@ class DiskSpriteApp(tk.Tk):
         self.style.map("TCombobox", fieldbackground=[("readonly", t["panel"])], foreground=[("readonly", t["fg"])],
                        selectbackground=[("readonly", t["panel"])], selectforeground=[("readonly", t["fg"])])
         self.theme_menu.configure(font=("Jost", 10) if retro else ("Consolas", 9, "bold"))
-        popdown = self.tk.call("ttk::combobox::PopdownWindow", self.theme_menu)
-        self.tk.call(f"{popdown}.f.l", "configure", "-background", t["panel"], "-foreground", t["fg"],
-                     "-selectbackground", t["dim"], "-selectforeground", t["accent"])
+        self.hogs_drive_combo.configure(font=("Courier Prime", 10) if retro else ("Consolas", 9, "bold"))
+        for combo in (self.theme_menu, self.hogs_drive_combo):
+            popdown = self.tk.call("ttk::combobox::PopdownWindow", combo)
+            self.tk.call(f"{popdown}.f.l", "configure", "-background", t["panel"], "-foreground", t["fg"],
+                         "-selectbackground", t["dim"], "-selectforeground", t["accent"])
+
+        hogs_accent = t["accents"][3] if retro else t["dim"]
+        self.style.configure(
+            "Hogs.Treeview",
+            background=t["panel"],
+            fieldbackground=t["panel"],
+            foreground=t["fg"],
+            bordercolor=t["dim"] if retro else t["border"],
+            lightcolor=t["panel"],
+            darkcolor=t["panel"],
+            rowheight=26 if retro else 22,
+            font=("Courier Prime", 10) if retro else ("Consolas", 9),
+        )
+        self.style.map(
+            "Hogs.Treeview",
+            background=[("selected", hogs_accent if retro else t["dim"])],
+            foreground=[("selected", t["fg"] if retro else t["accent"])],
+        )
+        self.style.configure(
+            "Hogs.Treeview.Heading",
+            background=hogs_accent if retro else t["panel"],
+            foreground=t["fg"],
+            bordercolor=t["border"],
+            relief="flat" if retro else "raised",
+            font=("Jost", 10, "bold") if retro else ("Consolas", 9, "bold"),
+        )
+        self.style.map(
+            "Hogs.Treeview.Heading",
+            background=[("active", t["dim"])],
+            foreground=[("active", t["accent"])],
+        )
+        for orient in ("Vertical", "Horizontal"):
+            self.style.configure(
+                f"Hogs.{orient}.TScrollbar",
+                background=t["dim"],
+                troughcolor=t["bg"],
+                bordercolor=t["bg"],
+                arrowcolor=t["fg"],
+            )
+        self.hogs_menu.configure(
+            bg=t["panel"],
+            fg=t["fg"],
+            activebackground=hogs_accent if retro else t["dim"],
+            activeforeground=t["fg"] if retro else t["accent"],
+            font=("Jost", 10) if retro else ("Consolas", 9),
+        )
 
         def recolor(widget, accent):
             cls = widget.winfo_class()
