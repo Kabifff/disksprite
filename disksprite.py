@@ -9,11 +9,35 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
+import webbrowser
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
+
+from updater import (
+    RELEASES_PAGE_URL,
+    UPDATE_INTERVAL_24H,
+    UPDATE_INTERVAL_LABELS,
+    UPDATE_MODE_AUTO_CHECK,
+    UPDATE_MODE_AUTO_INSTALL,
+    UPDATE_MODE_LABELS,
+    UPDATE_MODE_MANUAL,
+    VALID_UPDATE_INTERVALS,
+    UpdateCheckResult,
+    check_for_updates,
+    download_update_asset,
+    launch_windows_update_install,
+    load_local_build_info,
+    load_update_config,
+    normalize_update_interval,
+    normalize_update_mode,
+    save_update_config,
+    should_run_scheduled_check,
+    update_storage_dir,
+)
 
 try:
     import winsound
@@ -148,9 +172,15 @@ class DiskSpriteApp(tk.Tk):
 
         self.warp_records = self._load_warp_db()
         self.dupe_paths = []
+        self.update_config = load_update_config()
+        self.last_update_result: UpdateCheckResult | None = None
+        self._update_busy = False
+        self._update_dialog = None
         self._build_ui()
         self.apply_theme()
         self._animate_crt()
+        self.after(3500, lambda: self._maybe_run_auto_update_check(is_startup=True))
+        self._schedule_update_heartbeat()
 
     # ---------- Helpers ----------
     def beep(self, freq: int = 880, dur: int = 35):
@@ -248,6 +278,9 @@ class DiskSpriteApp(tk.Tk):
         )
         self.theme_menu.pack(side="left")
         self.theme_menu.bind("<<ComboboxSelected>>", lambda e: self.apply_theme())
+
+        self.update_btn = self._make_btn(right_hdr, "UPDATES", self.open_update_dialog)
+        self.update_btn.pack(side="left", padx=(8, 0))
 
         self.tab_strip = tk.Frame(self)
         self.tab_strip.pack(fill="x", padx=10, pady=(6, 0))
@@ -786,6 +819,396 @@ class DiskSpriteApp(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # ---------- Software Updates (Manual, Opt-in Auto-Check, Opt-in Auto-Install) ----------
+    def _schedule_update_heartbeat(self):
+        self.after(15 * 60 * 1000, self._on_update_heartbeat)
+
+    def _on_update_heartbeat(self):
+        self._maybe_run_auto_update_check(is_startup=False)
+        self._schedule_update_heartbeat()
+
+    def _save_update_prefs(self, mode: str, check_on_startup: bool, interval_key: str):
+        self.update_config["update_mode"] = normalize_update_mode(mode)
+        self.update_config["update_check_on_startup"] = bool(check_on_startup)
+        self.update_config["update_check_interval"] = normalize_update_interval(interval_key)
+        save_update_config(self.update_config)
+        self.status_var.set(
+            f"UPDATE POLICY SAVED // {UPDATE_MODE_LABELS[self.update_config['update_mode']]}"
+        )
+        if (
+            self.update_config["update_mode"] != UPDATE_MODE_MANUAL
+            and self.last_update_result is None
+            and self.update_config["update_check_on_startup"]
+        ):
+            self.after(300, lambda: self._maybe_run_auto_update_check(is_startup=True))
+
+    def _maybe_run_auto_update_check(self, is_startup: bool = False):
+        if self._update_busy:
+            return
+        if not should_run_scheduled_check(
+            mode=self.update_config.get("update_mode", UPDATE_MODE_MANUAL),
+            check_on_startup=bool(self.update_config.get("update_check_on_startup", True)),
+            interval_key=str(self.update_config.get("update_check_interval", UPDATE_INTERVAL_24H)),
+            last_check_ts=float(self.update_config.get("last_update_check_ts") or 0.0),
+            now_ts=time.time(),
+            is_startup=is_startup,
+        ):
+            return
+        self._start_update_check(interactive=False)
+
+    def _refresh_update_button(self):
+        t = THEMES[self.current_theme.get()]
+        retro = t.get("retro", False)
+        res = self.last_update_result
+        has_upd = bool(res and res.update_available and not res.skipped)
+        lbl = "★ UPDATE READY" if has_upd else "UPDATES"
+        self.update_btn.label = lbl
+        self.update_btn.configure(
+            text=lbl if retro else f"[ {lbl} ]",
+            bg=t["warn"] if has_upd else (t["accents"][1] if retro else t["panel"]),
+            fg=t["banner_fg"] if (has_upd and retro) else (t["bg"] if has_upd else t["fg"]),
+        )
+
+    def _start_update_check(self, interactive: bool = True):
+        if self._update_busy:
+            if interactive:
+                self.open_update_dialog()
+            return
+        self._update_busy = True
+        if interactive:
+            self.status_var.set("CHECKING GITHUB RELEASES FOR DISKSPRITE UPDATES...")
+            self._set_update_dialog_busy(True, "Checking GitHub Releases for DiskSprite updates...")
+
+        cfg_snap = dict(self.update_config)
+
+        def worker():
+            try:
+                result = check_for_updates(VERSION, config=cfg_snap)
+                self.after(0, lambda r=result: self._on_update_check_ok(r, interactive))
+            except Exception as exc:
+                err = str(exc)
+                self.after(0, lambda e=err: self._on_update_check_err(e, interactive))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_check_ok(self, result: UpdateCheckResult, interactive: bool):
+        self._update_busy = False
+        self.last_update_result = result
+        self.update_config["last_update_check_ts"] = time.time()
+        save_update_config(self.update_config)
+        self._refresh_update_button()
+        self._refresh_update_dialog()
+
+        if result.update_available:
+            self.status_var.set(result.summary)
+            if not interactive and result.skipped:
+                return
+            mode = self.update_config.get("update_mode", UPDATE_MODE_MANUAL)
+            if not interactive and mode == UPDATE_MODE_AUTO_INSTALL:
+                self._download_and_install_update(silent=True)
+            elif interactive and (self._update_dialog is None or not self._update_dialog.winfo_exists()):
+                self.open_update_dialog()
+        elif interactive:
+            self.status_var.set(result.summary)
+            if self._update_dialog is None or not self._update_dialog.winfo_exists():
+                messagebox.showinfo("DiskSprite Updates", result.summary)
+
+    def _on_update_check_err(self, err: str, interactive: bool):
+        self._update_busy = False
+        self._set_update_dialog_busy(False, f"Update check failed: {err}")
+        if interactive:
+            self.status_var.set(f"UPDATE CHECK FAILED: {err}")
+            if self._update_dialog is None or not self._update_dialog.winfo_exists():
+                messagebox.showerror("DiskSprite Updates", f"Could not check for updates:\n{err}")
+
+    def _download_and_install_update(self, silent: bool = False):
+        res = self.last_update_result
+        if self._update_busy or res is None or res.remote_info is None:
+            return
+        self._update_busy = True
+        release = res.remote_info
+        local_info = res.local_info
+        updates_dir = update_storage_dir(local_info.is_installed) / "updates"
+        self.status_var.set(f"DOWNLOADING {release.asset_name}...")
+        self._set_update_dialog_busy(True, f"Downloading {release.asset_name}...", pct=0)
+
+        def worker():
+            try:
+                def on_prog(frac: float, msg: str):
+                    self.after(0, lambda f=frac, m=msg: self._set_update_dialog_busy(True, m, pct=int(f * 100)))
+
+                downloaded = download_update_asset(release, updates_dir, on_progress=on_prog)
+                action = launch_windows_update_install(downloaded, local_info, updates_dir, silent=silent)
+                self.after(0, lambda p=downloaded, a=action: self._on_update_install_ready(release, p, a, silent))
+            except Exception as exc:
+                err = str(exc)
+                self.after(0, lambda e=err: self._on_update_install_err(e, silent))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_install_ready(self, release, downloaded: Path, action: str, silent: bool):
+        self._update_busy = False
+        if release.sha256:
+            self.update_config["last_installed_update_sha256"] = release.sha256
+        self.update_config["skipped_update_id"] = ""
+        save_update_config(self.update_config)
+
+        if action == "restart_required":
+            self.status_var.set(f"APPLYING {release.version_label} — RESTARTING DISKSPRITE...")
+            self.after(350, self.destroy)
+        else:
+            msg = f"Verified update downloaded to:\n{downloaded}\n\n(Auto-swap applies when running packaged Windows builds.)"
+            self.status_var.set(f"UPDATE DOWNLOADED: {downloaded}")
+            self._set_update_dialog_busy(False, f"Downloaded & verified: {downloaded}")
+            if not silent:
+                messagebox.showinfo("DiskSprite Update Downloaded", msg)
+
+    def _on_update_install_err(self, err: str, silent: bool):
+        self._update_busy = False
+        self._set_update_dialog_busy(False, f"Update failed: {err}")
+        self.status_var.set(f"UPDATE FAILED: {err}")
+        if not silent:
+            messagebox.showerror("DiskSprite Update Error", err)
+
+    def _skip_current_update(self):
+        res = self.last_update_result
+        if not res or not res.remote_info:
+            return
+        remote_id = (res.remote_info.sha256 or res.remote_info.tag_name).lower()
+        self.update_config["skipped_update_id"] = remote_id
+        save_update_config(self.update_config)
+        self.last_update_result = UpdateCheckResult(
+            update_available=True,
+            local_info=res.local_info,
+            remote_info=res.remote_info,
+            summary=f"Skipped {res.remote_info.version_label} — click Check Now anytime to install.",
+            skipped=True,
+        )
+        self._refresh_update_button()
+        self._refresh_update_dialog()
+
+    def open_update_dialog(self):
+        if self._update_dialog is not None and self._update_dialog.winfo_exists():
+            self._update_dialog.lift()
+            self._update_dialog.focus_force()
+            self._refresh_update_dialog()
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title("DiskSprite Software Updates")
+        dlg.geometry("660x540")
+        dlg.minsize(580, 460)
+        dlg.transient(self)
+        self._update_dialog = dlg
+
+        dlg.mode_var = tk.StringVar(value=self.update_config.get("update_mode", UPDATE_MODE_MANUAL))
+        dlg.startup_var = tk.BooleanVar(value=bool(self.update_config.get("update_check_on_startup", True)))
+        cur_int = normalize_update_interval(self.update_config.get("update_check_interval", UPDATE_INTERVAL_24H))
+        dlg.interval_label_var = tk.StringVar(value=UPDATE_INTERVAL_LABELS[cur_int])
+        label_to_key = {UPDATE_INTERVAL_LABELS[k]: k for k in VALID_UPDATE_INTERVALS}
+
+        def sync_schedule_state(*_args):
+            auto_on = dlg.mode_var.get() != UPDATE_MODE_MANUAL
+            dlg.startup_chk.configure(state="normal" if auto_on else "disabled")
+            dlg.interval_cb.configure(state="readonly" if auto_on else "disabled")
+
+        def on_pref_change(*_args):
+            sync_schedule_state()
+            key = label_to_key.get(dlg.interval_label_var.get(), UPDATE_INTERVAL_24H)
+            self._save_update_prefs(dlg.mode_var.get(), dlg.startup_var.get(), key)
+
+        root = tk.Frame(dlg, padx=14, pady=12)
+        root.pack(fill="both", expand=True)
+        dlg.root_frame = root
+
+        dlg.title_lbl = tk.Label(root, text="DISKSPRITE SOFTWARE UPDATES", font=("Consolas", 12, "bold"), anchor="w")
+        dlg.title_lbl.pack(fill="x", pady=(0, 8))
+
+        policy_frame = tk.LabelFrame(root, text=" Update Preference (Automatic Checking Is Opt-In) ", padx=10, pady=8)
+        policy_frame.pack(fill="x", pady=(0, 8))
+        dlg.policy_frame = policy_frame
+
+        dlg.radios = []
+        for mode_key in (UPDATE_MODE_MANUAL, UPDATE_MODE_AUTO_CHECK, UPDATE_MODE_AUTO_INSTALL):
+            rb = tk.Radiobutton(
+                policy_frame,
+                text=UPDATE_MODE_LABELS[mode_key],
+                variable=dlg.mode_var,
+                value=mode_key,
+                command=on_pref_change,
+                anchor="w",
+                justify="left",
+            )
+            rb.pack(fill="x", pady=2)
+            dlg.radios.append(rb)
+
+        sched_row = tk.Frame(policy_frame)
+        sched_row.pack(fill="x", pady=(6, 2), padx=(18, 0))
+        dlg.sched_row = sched_row
+
+        dlg.startup_chk = tk.Checkbutton(
+            sched_row,
+            text="Check on startup",
+            variable=dlg.startup_var,
+            command=on_pref_change,
+        )
+        dlg.startup_chk.pack(side="left", padx=(0, 12))
+
+        dlg.int_lbl = tk.Label(sched_row, text="Check interval:")
+        dlg.int_lbl.pack(side="left", padx=(0, 6))
+
+        dlg.interval_cb = ttk.Combobox(
+            sched_row,
+            textvariable=dlg.interval_label_var,
+            values=[UPDATE_INTERVAL_LABELS[k] for k in VALID_UPDATE_INTERVALS],
+            state="readonly",
+            width=30,
+        )
+        dlg.interval_cb.pack(side="left", fill="x", expand=True)
+        dlg.interval_cb.bind("<<ComboboxSelected>>", on_pref_change)
+
+        dlg.status_lbl = tk.Label(root, text="Click 'Check Now' to query GitHub Releases.", anchor="w", justify="left", wraplength=610)
+        dlg.status_lbl.pack(fill="x", pady=(4, 4))
+
+        dlg.progress = ttk.Progressbar(root, mode="determinate", maximum=100)
+        dlg.progress.pack(fill="x", pady=(0, 6))
+
+        dlg.details_txt = tk.Text(root, height=10, wrap="word", state="disabled")
+        dlg.details_txt.pack(fill="both", expand=True, pady=(0, 10))
+
+        btn_row1 = tk.Frame(root)
+        btn_row1.pack(fill="x", pady=(0, 6))
+        dlg.btn_row1 = btn_row1
+        dlg.check_btn = self._make_btn(btn_row1, "CHECK NOW", lambda: self._start_update_check(interactive=True))
+        dlg.check_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        dlg.install_btn = self._make_btn(btn_row1, "DOWNLOAD & INSTALL", lambda: self._download_and_install_update(silent=False))
+        dlg.install_btn.pack(side="left", fill="x", expand=True)
+
+        btn_row2 = tk.Frame(root)
+        btn_row2.pack(fill="x")
+        dlg.btn_row2 = btn_row2
+        dlg.github_btn = self._make_btn(
+            btn_row2,
+            "VIEW ON GITHUB",
+            lambda: webbrowser.open(
+                self.last_update_result.remote_info.html_url
+                if self.last_update_result and self.last_update_result.remote_info
+                else RELEASES_PAGE_URL
+            ),
+        )
+        dlg.github_btn.pack(side="left", padx=(0, 6))
+        dlg.skip_btn = self._make_btn(btn_row2, "SKIP BUILD", self._skip_current_update)
+        dlg.skip_btn.pack(side="left", padx=(0, 6))
+        dlg.close_btn = self._make_btn(btn_row2, "CLOSE", dlg.destroy)
+        dlg.close_btn.pack(side="right")
+
+        sync_schedule_state()
+        self._retheme_update_dialog()
+        self._refresh_update_dialog()
+
+    def _set_update_dialog_busy(self, busy: bool, message: str = "", pct: int | None = None):
+        dlg = self._update_dialog
+        if dlg is None or not dlg.winfo_exists():
+            return
+        if message:
+            dlg.status_lbl.configure(text=message)
+        dlg.check_btn.configure(state="disabled" if busy else "normal")
+        if busy:
+            dlg.install_btn.configure(state="disabled")
+            dlg.skip_btn.configure(state="disabled")
+        if pct is None:
+            if busy:
+                dlg.progress.configure(mode="indeterminate")
+                dlg.progress.start(12)
+            else:
+                dlg.progress.stop()
+                dlg.progress.configure(mode="determinate", value=0)
+        else:
+            dlg.progress.stop()
+            dlg.progress.configure(mode="determinate", value=max(0, min(100, int(pct))))
+
+    def _refresh_update_dialog(self):
+        dlg = self._update_dialog
+        if dlg is None or not dlg.winfo_exists():
+            return
+        res = self.last_update_result
+        local = res.local_info if res else load_local_build_info(VERSION)
+        edition = "Windows Installed (Setup)" if local.is_installed else "Windows Portable"
+        lines = [
+            f"Current Edition:  {edition}",
+            f"Current Version:  v{local.version}",
+        ]
+        if res is None:
+            dlg.status_lbl.configure(text="No update check run yet this session. Click 'CHECK NOW' to check GitHub Releases.")
+            dlg.install_btn.configure(state="disabled")
+            dlg.skip_btn.configure(state="disabled")
+            dlg.progress.stop()
+            dlg.progress.configure(mode="determinate", value=0)
+            lines.append("")
+            lines.append("Automatic checking is opt-in. Select an automatic mode above to schedule checks on startup or every 6h / 12h / 24h / weekly.")
+        else:
+            dlg.status_lbl.configure(text=res.summary)
+            dlg.progress.stop()
+            dlg.progress.configure(mode="determinate", value=0)
+            dlg.check_btn.configure(state="normal")
+            can_install = bool(res.update_available and res.remote_info is not None)
+            dlg.install_btn.configure(state="normal" if can_install else "disabled")
+            dlg.skip_btn.configure(state="normal" if can_install else "disabled")
+            if res.remote_info:
+                r = res.remote_info
+                mb = r.size_bytes / (1024 * 1024) if r.size_bytes > 0 else 0.0
+                lines.extend(
+                    [
+                        "",
+                        f"Latest Release:   {r.release_name} ({r.tag_name})",
+                        f"Asset Package:    {r.asset_name} ({mb:.1f} MB)",
+                        f"Updated (UTC):    {r.updated_at or 'N/A'}",
+                        f"SHA-256 Digest:   {r.sha256[:24] + '…' if r.sha256 else 'Not published'}",
+                    ]
+                )
+                if r.notes:
+                    lines.extend(["", "Release Notes:", r.notes])
+
+        dlg.details_txt.configure(state="normal")
+        dlg.details_txt.delete("1.0", "end")
+        dlg.details_txt.insert("end", "\n".join(lines))
+        dlg.details_txt.configure(state="disabled")
+
+    def _retheme_update_dialog(self):
+        dlg = self._update_dialog
+        if dlg is None or not dlg.winfo_exists():
+            return
+        t = THEMES[self.current_theme.get()]
+        retro = t.get("retro", False)
+        body_font = ("Jost", 10) if retro else ("Consolas", 9)
+        bold_font = ("Jost", 10, "bold") if retro else ("Consolas", 9, "bold")
+        mono_font = ("Courier Prime", 10) if retro else ("Consolas", 9)
+        dlg.configure(bg=t["bg"])
+        dlg.root_frame.configure(bg=t["bg"])
+        dlg.title_lbl.configure(bg=t["bg"], fg=t["fg"], font=("Jost", 13, "bold") if retro else ("Consolas", 11, "bold"))
+        dlg.policy_frame.configure(bg=t["panel"], fg=t["fg"], font=bold_font)
+        dlg.sched_row.configure(bg=t["panel"])
+        for rb in dlg.radios:
+            rb.configure(bg=t["panel"], fg=t["fg"], selectcolor=t["bg"], activebackground=t["panel"], activeforeground=t["accent"], font=body_font)
+        dlg.startup_chk.configure(bg=t["panel"], fg=t["fg"], selectcolor=t["bg"], activebackground=t["panel"], activeforeground=t["accent"], font=body_font)
+        dlg.int_lbl.configure(bg=t["panel"], fg=t["fg"], font=body_font)
+        dlg.status_lbl.configure(bg=t["bg"], fg=t["fg"], font=bold_font)
+        dlg.details_txt.configure(bg=t["panel"], fg=t["fg"], font=mono_font, relief="flat" if retro else "sunken")
+        for row in (dlg.btn_row1, dlg.btn_row2):
+            row.configure(bg=t["bg"])
+        for idx, btn in enumerate((dlg.check_btn, dlg.install_btn, dlg.github_btn, dlg.skip_btn, dlg.close_btn)):
+            bg = t["accents"][idx % len(t["accents"])] if retro else t["panel"]
+            btn.configure(
+                text=btn.label if retro else f"[ {btn.label} ]",
+                bg=bg,
+                fg=t["fg"],
+                activebackground=t["fg"],
+                activeforeground=t["bg"],
+                font=bold_font,
+                relief="flat" if retro else "ridge",
+                bd=0 if retro else 2,
+            )
+
     # ---------- Theme Engine ----------
     def _paint_tabs(self):
         t = THEMES[self.current_theme.get()]
@@ -834,6 +1257,8 @@ class DiskSpriteApp(tk.Tk):
 
         def recolor(widget, accent):
             cls = widget.winfo_class()
+            if cls == "Toplevel":
+                return
             if hasattr(widget, "accent_index") and retro:
                 accent = t["accents"][widget.accent_index]
             if cls in ("Label", "Checkbutton", "Button", "Text", "Entry", "Listbox"):
@@ -879,6 +1304,8 @@ class DiskSpriteApp(tk.Tk):
         self.crt_chk.configure(text="MOTION" if retro else "CRT")
         self.admin_widget.configure(bg=t["panel"], fg=t["warn"] if not is_admin() else t["fg"])
         self.status_bar.configure(relief="flat" if retro else "sunken", bg=t["dim"] if retro else t["bg"])
+        self._refresh_update_button()
+        self._retheme_update_dialog()
         self._paint_tabs()
         self._draw_crt_banner()
 
