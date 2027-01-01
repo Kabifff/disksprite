@@ -31,7 +31,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 WARP_DB = Path("warped_folders.json")
 DEFAULT_THEME = "ATOMIC AGE (1950s)"
 

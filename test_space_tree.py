@@ -43,13 +43,21 @@ class SpaceTreeTest(unittest.TestCase):
         all_dirs = [d.name for d in root.iter_dirs()]
         self.assertEqual(all_dirs, [self.root.name, "alpha", "deep", "beta"])
 
+    @staticmethod
+    def _create_dir_link(target: Path, link: Path):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError:
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+
     def test_scan_does_not_follow_symlinks(self):
         external = Path(tempfile.mkdtemp())
         try:
             (external / "outside.bin").write_bytes(b"z" * 10000)
             (self.root / "real.bin").write_bytes(b"a" * 300)
             link = self.root / "linked_dir"
-            os.symlink(external, link, target_is_directory=True)
+            self._create_dir_link(external, link)
 
             res = st.scan_tree(self.root)
             self.assertEqual(res.root.size_bytes, 300)
@@ -102,13 +110,13 @@ class SpaceTreeTest(unittest.TestCase):
         self.assertEqual(dry.deleted, [alpha_dir])
         self.assertTrue(nested_file.exists())
 
-        # Symlink deletion must NOT delete target directory contents.
+        # Symlink / junction deletion must NOT delete target directory contents.
         external = Path(tempfile.mkdtemp())
         try:
             ext_file = external / "keep.txt"
             ext_file.write_text("safe", encoding="utf-8")
             link = self.root / "ext_link"
-            os.symlink(external, link, target_is_directory=True)
+            self._create_dir_link(external, link)
 
             rep = st.delete_paths([alpha_dir, nested_file, link, Path(os.path.abspath(os.sep))])
             self.assertFalse(alpha_dir.exists())
