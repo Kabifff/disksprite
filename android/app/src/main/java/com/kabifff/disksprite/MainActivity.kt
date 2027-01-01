@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.kabifff.disksprite.ui.theme.THEMES
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -116,6 +117,105 @@ fun DiskSpriteAndroidConsole() {
     var cancelFlag by remember { mutableStateOf<AtomicBoolean?>(null) }
     var activeScanJob by remember { mutableStateOf<Job?>(null) }
     var confirmDeleteNode by remember { mutableStateOf<SpaceNode?>(null) }
+
+    // Software updater state (opt-in automatic checks with startup + 6h / 12h / 24h / weekly intervals)
+    val updateStore = remember { DiskSpriteUpdateStore(context.applicationContext) }
+    val updateManager = remember { DiskSpriteUpdateManager(context.applicationContext) }
+    var updateMode by remember { mutableStateOf(updateStore.loadMode()) }
+    var checkOnStartup by remember { mutableStateOf(updateStore.loadCheckOnStartup()) }
+    var updateInterval by remember { mutableStateOf(updateStore.loadInterval()) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var downloadFraction by remember { mutableFloatStateOf(0f) }
+    var updateStatus by remember { mutableStateOf("") }
+    var updateAvailable by remember { mutableStateOf(false) }
+    var latestRelease by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+
+    suspend fun performApkDownloadAndInstall(release: ReleaseUpdateInfo) {
+        isDownloadingUpdate = true
+        downloadFraction = 0f
+        updateStatus = "Downloading ${release.assetName}…"
+        runCatching {
+            updateManager.downloadAndVerifyApk(release) { frac ->
+                downloadFraction = frac
+            }
+        }.onSuccess { apkFile ->
+            if (release.sha256.isNotBlank()) {
+                updateStore.saveLastInstalledSha(release.sha256)
+            }
+            updateStore.saveSkippedId("")
+            isDownloadingUpdate = false
+            downloadFraction = 1f
+            updateStatus = "Verified ${release.assetName} (SHA-256 OK) — opening installer…"
+            runCatching {
+                context.startActivity(updateManager.buildInstallApkIntent(apkFile))
+            }.onFailure { err ->
+                updateStatus = "Installer failed to launch: ${err.message}"
+            }
+        }.onFailure { err ->
+            isDownloadingUpdate = false
+            updateStatus = "Download failed: ${err.message}"
+        }
+    }
+
+    fun runUpdateCheck(interactive: Boolean) {
+        if (isCheckingUpdate || isDownloadingUpdate) return
+        scope.launch {
+            isCheckingUpdate = true
+            if (interactive) updateStatus = "Checking GitHub Releases…"
+            runCatching {
+                updateManager.checkForUpdates(
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    skippedId = updateStore.loadSkippedId(),
+                    lastInstalledSha = updateStore.loadLastInstalledSha(),
+                )
+            }.onSuccess { result ->
+                updateStore.saveLastCheckMs(System.currentTimeMillis())
+                isCheckingUpdate = false
+                latestRelease = result.release
+                updateAvailable = result.updateAvailable && (interactive || !result.skipped)
+                updateStatus = result.summary
+                val rel = result.release
+                if (!interactive &&
+                    result.updateAvailable &&
+                    !result.skipped &&
+                    rel != null &&
+                    updateMode == UpdateMode.AUTO_INSTALL &&
+                    !isScanning
+                ) {
+                    performApkDownloadAndInstall(rel)
+                }
+            }.onFailure { err ->
+                isCheckingUpdate = false
+                if (interactive) updateStatus = "Update check failed: ${err.message}"
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val startupDue = UpdateEvaluator.shouldRunScheduledCheck(
+            mode = updateMode,
+            checkOnStartup = checkOnStartup,
+            interval = updateInterval,
+            lastCheckEpochMs = updateStore.loadLastCheckMs(),
+            nowEpochMs = System.currentTimeMillis(),
+            isStartup = true,
+        )
+        if (startupDue) runUpdateCheck(interactive = false)
+        while (true) {
+            delay(15L * 60_000L)
+            val periodicDue = UpdateEvaluator.shouldRunScheduledCheck(
+                mode = updateMode,
+                checkOnStartup = checkOnStartup,
+                interval = updateInterval,
+                lastCheckEpochMs = updateStore.loadLastCheckMs(),
+                nowEpochMs = System.currentTimeMillis(),
+                isStartup = false,
+            )
+            if (periodicDue) runUpdateCheck(interactive = false)
+        }
+    }
 
     // Checked again on every return to the app, because access is granted on a settings screen.
     var allFilesAccess by remember { mutableStateOf(hasAllFilesAccess()) }
@@ -203,6 +303,57 @@ fun DiskSpriteAndroidConsole() {
     val totalBytes = stat?.let { it.blockCountLong * it.blockSizeLong } ?: 0L
     val freeBytes = stat?.let { it.availableBlocksLong * it.blockSizeLong } ?: 0L
 
+    if (showUpdateDialog) {
+        DiskSpriteUpdateDialog(
+            t = t,
+            updateMode = updateMode,
+            checkOnStartup = checkOnStartup,
+            updateInterval = updateInterval,
+            isChecking = isCheckingUpdate,
+            isDownloading = isDownloadingUpdate,
+            downloadFraction = downloadFraction,
+            statusText = updateStatus,
+            updateAvailable = updateAvailable,
+            latestRelease = latestRelease,
+            onSelectMode = { mode ->
+                updateMode = mode
+                updateStore.saveMode(mode)
+                if (mode != UpdateMode.MANUAL && latestRelease == null && checkOnStartup) {
+                    runUpdateCheck(interactive = false)
+                } else if (mode == UpdateMode.AUTO_INSTALL && updateAvailable && latestRelease != null && !isScanning) {
+                    scope.launch { performApkDownloadAndInstall(latestRelease!!) }
+                }
+            },
+            onSetCheckOnStartup = { enabled ->
+                checkOnStartup = enabled
+                updateStore.saveCheckOnStartup(enabled)
+            },
+            onSelectInterval = { interval ->
+                updateInterval = interval
+                updateStore.saveInterval(interval)
+            },
+            onCheckNow = { runUpdateCheck(interactive = true) },
+            onDownloadAndInstall = {
+                val rel = latestRelease
+                if (rel != null && !isCheckingUpdate && !isDownloadingUpdate) {
+                    scope.launch { performApkDownloadAndInstall(rel) }
+                }
+            },
+            onSkipBuild = {
+                val rel = latestRelease
+                if (rel != null) {
+                    updateStore.saveSkippedId(rel.sha256.ifBlank { rel.tagName })
+                    updateAvailable = false
+                    updateStatus = "Skipped ${rel.versionLabel} — tap Check Now anytime to install."
+                }
+            },
+            onOpenReleaseUrl = { url ->
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            },
+            onDismiss = { showUpdateDialog = false },
+        )
+    }
+
     val visibleRows = remember(spaceRoot, expandedPaths) {
         spaceRoot?.let { flattenSpaceTree(it, expandedPaths) } ?: emptyList()
     }
@@ -280,7 +431,14 @@ fun DiskSpriteAndroidConsole() {
         contentPadding = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).add(WindowInsets(bottom = 16.dp)).asPaddingValues(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item { Header(t) { themeIdx = (themeIdx + 1) % THEMES.size } }
+        item {
+            Header(
+                t = t,
+                updateAvailable = updateAvailable,
+                onSwitchTheme = { themeIdx = (themeIdx + 1) % THEMES.size },
+                onOpenUpdates = { showUpdateDialog = true },
+            )
+        }
 
         if (!allFilesAccess && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             item {

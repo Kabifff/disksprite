@@ -80,7 +80,12 @@ private fun DrawScope.atomicBanner(sunX: Float, sunY: Float) {
 }
 
 @Composable
-fun Header(t: SpriteTheme, onSwitchTheme: () -> Unit) {
+fun Header(
+    t: SpriteTheme,
+    updateAvailable: Boolean = false,
+    onSwitchTheme: () -> Unit,
+    onOpenUpdates: () -> Unit = {},
+) {
     val insets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
     if (!t.retro) {
         Row(
@@ -88,8 +93,11 @@ fun Header(t: SpriteTheme, onSwitchTheme: () -> Unit) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(">> DISKSPRITE v${BuildConfig.VERSION_NAME}", color = t.fg, fontFamily = t.font, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-            ThemeSwitch(t, onSwitchTheme)
+            Text(">> DISKSPRITE v${BuildConfig.VERSION_NAME}", color = t.fg, fontFamily = t.font, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                UpdateSwitch(t, updateAvailable, onOpenUpdates)
+                ThemeSwitch(t, onSwitchTheme)
+            }
         }
         return
     }
@@ -108,9 +116,41 @@ fun Header(t: SpriteTheme, onSwitchTheme: () -> Unit) {
                 Text("DiskSprite", color = Paper, fontFamily = Yellowtail, fontSize = 44.sp, lineHeight = 50.sp)
                 Text("The modern way to a tidy drive", color = Paper, fontFamily = Jost, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 Spacer(Modifier.height(4.dp))
-                ThemeSwitch(t, onSwitchTheme)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    ThemeSwitch(t, onSwitchTheme)
+                    UpdateSwitch(t, updateAvailable, onOpenUpdates)
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun UpdateSwitch(t: SpriteTheme, updateAvailable: Boolean, onClick: () -> Unit) {
+    val label = if (updateAvailable) "★ Update" else "Updates"
+    Box(
+        Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClickLabel = "Check for updates", onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            if (t.retro) label else t.label(label),
+            color = when {
+                t.retro && updateAvailable -> Paper
+                t.retro -> Ink
+                updateAvailable -> t.warn
+                else -> t.fg
+            },
+            fontFamily = t.font,
+            fontWeight = FontWeight.Bold,
+            fontSize = 12.sp,
+            modifier = if (t.retro) {
+                Modifier
+                    .background(if (updateAvailable) Coral else Paper, CircleShape)
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
+            } else {
+                Modifier
+            },
+        )
     }
 }
 

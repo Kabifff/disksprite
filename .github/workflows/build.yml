@@ -21,7 +21,7 @@ jobs:
           python-version: '3.12'
 
       - name: Run Python Unit Tests
-        run: python -m unittest -v test_folder_move.py test_space_tree.py
+        run: python -m unittest -v test_folder_move.py test_space_tree.py test_updater.py
 
       - name: Install PyInstaller
         run: pip install pyinstaller
