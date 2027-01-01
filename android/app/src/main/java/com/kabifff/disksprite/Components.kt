@@ -270,3 +270,93 @@ fun FileRow(t: SpriteTheme, name: String, kind: String, bytes: Long, share: Floa
         }
     }
 }
+
+@Composable
+fun TreeFileRow(
+    t: SpriteTheme,
+    row: VisibleTreeRow,
+    color: Color,
+    onRowClick: () -> Unit,
+    onDeleteClick: () -> Unit,
+) {
+    val node = row.node
+    val indentDp = (row.depth.coerceAtMost(6) * 14).dp
+    val chevron = when {
+        node.isDir && node.children.isNotEmpty() -> if (row.isExpanded) "▾ " else "▸ "
+        node.isDir -> "• "
+        node.isLink -> "↗ "
+        else -> ""
+    }
+    val pct = (row.shareOfRoot * 100f).toInt().coerceIn(0, 100)
+    val subtitle = when {
+        node.isLink -> if (t.retro) "Link" else "[LINK]"
+        node.isDir -> {
+            val totalItems = node.fileCount + node.dirCount
+            if (t.retro) "Folder · $totalItems items · $pct%" else "[DIR] $totalItems items ($pct%)"
+        }
+        else -> if (t.retro) "File · $pct%" else "[FILE] ($pct%)"
+    }
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = indentDp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (row.depth > 0) {
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .height(52.dp)
+                    .background(if (t.retro) t.dim else t.fg.copy(alpha = 0.35f))
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        Column(
+            Modifier
+                .weight(1f)
+                .clip(t.shape)
+                .background(t.panel)
+                .border(1.dp, if (row.isExpanded) t.fg else t.dim, t.shape)
+                .clickable(onClick = onRowClick)
+                .padding(horizontal = 12.dp, vertical = 9.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "$chevron${node.file.name.ifEmpty { node.file.path }}",
+                    Modifier.weight(1f),
+                    color = t.fg,
+                    fontFamily = t.font,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = if (t.retro) 15.sp else 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.MiddleEllipsis,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    formatBytes(node.sizeBytes).trim(),
+                    color = t.fg,
+                    fontFamily = t.font,
+                    fontSize = if (t.retro) 14.sp else 12.sp,
+                )
+            }
+            Spacer(Modifier.height(5.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f).height(9.dp).clip(t.shape).background(t.bg)) {
+                    Box(Modifier.fillMaxHeight().fillMaxWidth(row.shareOfRoot.coerceIn(0.02f, 1f)).clip(t.shape).background(color))
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(subtitle, color = t.fg, fontFamily = t.font, fontSize = 11.sp)
+            }
+        }
+        Spacer(Modifier.width(6.dp))
+        SpriteButton(
+            t = t,
+            text = "Del",
+            danger = true,
+            onClick = onDeleteClick,
+            modifier = Modifier.widthIn(min = 58.dp),
+        )
+    }
+}
+
