@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -359,4 +361,152 @@ fun TreeFileRow(
         )
     }
 }
+
+@Composable
+fun TreemapCard(
+    t: SpriteTheme,
+    node: SpaceNode,
+    onDrillDown: (SpaceNode) -> Unit,
+    onSelectFile: (SpaceNode) -> Unit,
+) {
+    val children = if (node.isDir && node.children.isNotEmpty()) node.children else listOf(node)
+    BoxWithConstraints(
+        Modifier
+            .fillMaxWidth()
+            .height(280.dp)
+            .clip(t.shape)
+            .background(t.panel)
+            .border(if (t.retro) 2.dp else 1.dp, t.fg, t.shape)
+            .padding(4.dp)
+    ) {
+        val density = LocalDensity.current
+        val wPx = with(density) { maxWidth.toPx() }
+        val hPx = with(density) { maxHeight.toPx() }
+        val rects = computeTreemapRects(children, wPx, hPx, maxItems = 30)
+        rects.forEach { rect ->
+            val xDp = with(density) { rect.x.toDp() }
+            val yDp = with(density) { rect.y.toDp() }
+            val wDp = with(density) { rect.w.toDp() }
+            val hDp = with(density) { rect.h.toDp() }
+            if (wDp > 4.dp && hDp > 4.dp) {
+                val tileFill = if (t.retro) {
+                    t.accent(rect.colorIndex)
+                } else {
+                    if (rect.colorIndex % 2 == 0) t.dim else t.panel
+                }
+                Box(
+                    Modifier
+                        .offset(x = xDp, y = yDp)
+                        .size(width = wDp, height = hDp)
+                        .padding(1.dp)
+                        .clip(t.shape)
+                        .background(tileFill)
+                        .border(1.dp, t.fg, t.shape)
+                        .clickable {
+                            if (rect.node.isDir && rect.node.children.isNotEmpty()) {
+                                onDrillDown(rect.node)
+                            } else {
+                                onSelectFile(rect.node)
+                            }
+                        }
+                        .padding(4.dp)
+                ) {
+                    if (wDp >= 56.dp && hDp >= 26.dp) {
+                        Column {
+                            Text(
+                                rect.node.file.name.ifEmpty { rect.node.file.path },
+                                color = t.fg,
+                                fontFamily = t.font,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (hDp >= 42.dp) {
+                                Text(
+                                    formatBytes(rect.node.sizeBytes).trim(),
+                                    color = t.fg,
+                                    fontFamily = t.font,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SelectableFileRow(
+    t: SpriteTheme,
+    title: String,
+    subtitle: String,
+    bytes: Long,
+    checked: Boolean,
+    accentColor: Color,
+    onToggle: () -> Unit,
+    onInspect: (() -> Unit)? = null,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(t.shape)
+            .background(t.panel)
+            .border(1.dp, if (checked) t.warn else t.dim, t.shape)
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = { onToggle() },
+            colors = CheckboxDefaults.colors(
+                checkedColor = if (t.retro) t.warn else accentColor,
+                uncheckedColor = t.fg,
+                checkmarkColor = if (t.retro) t.onWarn else t.bg,
+            ),
+        )
+        Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+            Text(
+                title,
+                color = t.fg,
+                fontFamily = t.font,
+                fontWeight = FontWeight.Bold,
+                fontSize = if (t.retro) 14.sp else 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis,
+            )
+            Text(
+                subtitle,
+                color = t.fg,
+                fontFamily = t.font,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis,
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(
+            formatBytes(bytes).trim(),
+            color = t.fg,
+            fontFamily = t.font,
+            fontWeight = FontWeight.Bold,
+            fontSize = if (t.retro) 13.sp else 11.sp,
+        )
+        if (onInspect != null) {
+            Spacer(Modifier.width(6.dp))
+            SpriteButton(
+                t = t,
+                text = "View",
+                color = accentColor,
+                onClick = onInspect,
+                modifier = Modifier.widthIn(min = 56.dp),
+            )
+        }
+    }
+}
+
 

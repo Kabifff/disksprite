@@ -1,14 +1,34 @@
 import ctypes
 from folder_move import transfer
+from power_tools import (
+    CLEAN_PRESETS,
+    DuplicateGroup,
+    archive_pending_journal,
+    find_duplicate_groups,
+    inspect_warp_records,
+    load_app_settings,
+    load_pending_journal,
+    save_app_settings,
+    scan_clean_presets,
+    select_duplicates_by_strategy,
+)
 from space_tree import (
     SpaceNode,
+    TreemapRect,
+    compute_treemap_rects,
     deduplicate_nested_paths,
     delete_paths,
+    diff_snapshots,
+    filter_tree,
+    find_low_space_drives,
     format_tree_report,
     is_critical_system_path,
     is_drive_root,
     list_available_drives,
+    load_snapshot,
+    save_snapshot,
     scan_tree,
+    top_largest_files,
 )
 import hashlib
 import json
@@ -55,7 +75,7 @@ try:
 except ImportError:
     winsound = None
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 WARP_DB = Path("warped_folders.json")
 DEFAULT_THEME = "ATOMIC AGE (1950s)"
 
@@ -166,10 +186,16 @@ class DiskSpriteApp(tk.Tk):
             except Exception:
                 pass
 
-        self.current_theme = tk.StringVar(value=DEFAULT_THEME)
-        self.scanlines_on = tk.BooleanVar(value=True)
-        self.dry_run = tk.BooleanVar(value=False)
-        self.audio_on = tk.BooleanVar(value=True)
+        self.app_settings = load_app_settings()
+        saved_theme = self.app_settings.get("theme", DEFAULT_THEME)
+        if saved_theme not in THEMES:
+            saved_theme = DEFAULT_THEME
+
+        self.current_theme = tk.StringVar(value=saved_theme)
+        self.scanlines_on = tk.BooleanVar(value=bool(self.app_settings.get("scanlines_on", True)))
+        self.dry_run = tk.BooleanVar(value=bool(self.app_settings.get("dry_run", False)))
+        self.audio_on = tk.BooleanVar(value=bool(self.app_settings.get("audio_on", True)))
+        self.use_recycle_bin = tk.BooleanVar(value=bool(self.app_settings.get("use_recycle_bin", True)))
         self.sweep_y = 0
         self.orbit = 0.0
         self.tab_buttons = []
@@ -182,8 +208,15 @@ class DiskSpriteApp(tk.Tk):
         self.style.theme_use("clam")
 
         self.warp_records = self._load_warp_db()
-        self.dupe_paths = []
+        self.dupe_groups: list[DuplicateGroup] = []
+        self.dupe_marked_paths: set[Path] = set()
+        self.dupe_iid_to_path: dict[str, Path] = {}
+        self.dupe_cancel_event: threading.Event | None = None
         self.hogs_root: SpaceNode | None = None
+        self.hogs_display_root: SpaceNode | None = None
+        self.hogs_treemap_node: SpaceNode | None = None
+        self.hogs_treemap_rects: list[TreemapRect] = []
+        self.hogs_view_mode = "tree"
         self.hogs_iid_to_node: dict[str, SpaceNode] = {}
         self.hogs_node_to_iid: dict[int, str] = {}
         self.hogs_more_nodes: dict[str, tuple[SpaceNode, int]] = {}
@@ -192,9 +225,10 @@ class DiskSpriteApp(tk.Tk):
         self.hogs_expand_job: str | None = None
         self.hogs_drives: list[tuple[str, Path, int, int]] = []
         self.hogs_scan_id = 0
-        self.hogs_auto_expand = tk.BooleanVar(value=True)
+        self.hogs_auto_expand = tk.BooleanVar(value=bool(self.app_settings.get("hogs_auto_expand", True)))
         self.hogs_queue: queue.Queue = queue.Queue()
         self.hogs_poll_job: str | None = None
+        self.hogs_active_workers = 0
         self.update_config = load_update_config()
         self.last_update_result: UpdateCheckResult | None = None
         self._update_busy = False
@@ -202,8 +236,37 @@ class DiskSpriteApp(tk.Tk):
         self._build_ui()
         self.apply_theme()
         self._animate_crt()
+        self._check_low_space_startup()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(3500, lambda: self._maybe_run_auto_update_check(is_startup=True))
         self._schedule_update_heartbeat()
+
+    def _save_app_prefs(self):
+        try:
+            save_app_settings(
+                {
+                    "theme": self.current_theme.get(),
+                    "audio_on": bool(self.audio_on.get()),
+                    "scanlines_on": bool(self.scanlines_on.get()),
+                    "dry_run": bool(self.dry_run.get()),
+                    "use_recycle_bin": bool(self.use_recycle_bin.get()),
+                    "hogs_auto_expand": bool(self.hogs_auto_expand.get()),
+                    "hogs_dir": self.hogs_dir.get().strip() if hasattr(self, "hogs_dir") else str(Path.home()),
+                    "dupes_dir": self.dupes_dir.get().strip() if hasattr(self, "dupes_dir") else str(Path.home() / "Downloads"),
+                }
+            )
+        except Exception:
+            pass
+
+    def _on_close(self):
+        self._save_app_prefs()
+        self.destroy()
+
+    def _check_low_space_startup(self):
+        alerts = find_low_space_drives(self.hogs_drives, threshold_pct=10.0)
+        if alerts:
+            summary = ", ".join(f"{root} ({pct:.1f}% free)" for root, pct, _, _ in alerts[:3])
+            self.status_var.set(f"!! LOW DISK SPACE ALERT: {summary}")
 
     # ---------- Helpers ----------
     def beep(self, freq: int = 880, dur: int = 35):
@@ -280,14 +343,27 @@ class DiskSpriteApp(tk.Tk):
         right_hdr = tk.Frame(self.header)
         right_hdr.pack(side="right")
 
-        self.dry_chk = tk.Checkbutton(right_hdr, text="DRY RUN", variable=self.dry_run, font=("Consolas", 9, "bold"))
+        self.recycle_chk = tk.Checkbutton(
+            right_hdr, text="RECYCLE BIN", variable=self.use_recycle_bin, command=self._save_app_prefs, font=("Consolas", 9, "bold")
+        )
+        self.recycle_chk.pack(side="left", padx=(0, 10))
+
+        self.dry_chk = tk.Checkbutton(
+            right_hdr, text="DRY RUN", variable=self.dry_run, command=self._save_app_prefs, font=("Consolas", 9, "bold")
+        )
         self.dry_chk.pack(side="left", padx=(0, 10))
 
-        self.audio_chk = tk.Checkbutton(right_hdr, text="AUDIO", variable=self.audio_on, font=("Consolas", 9, "bold"))
+        self.audio_chk = tk.Checkbutton(
+            right_hdr, text="AUDIO", variable=self.audio_on, command=self._save_app_prefs, font=("Consolas", 9, "bold")
+        )
         self.audio_chk.pack(side="left", padx=(0, 10))
 
         self.crt_chk = tk.Checkbutton(
-            right_hdr, text="CRT", variable=self.scanlines_on, command=self._draw_crt_banner, font=("Consolas", 9, "bold")
+            right_hdr,
+            text="CRT",
+            variable=self.scanlines_on,
+            command=lambda: (self._draw_crt_banner(), self._save_app_prefs()),
+            font=("Consolas", 9, "bold"),
         )
         self.crt_chk.pack(side="left", padx=(0, 10))
 
@@ -300,7 +376,7 @@ class DiskSpriteApp(tk.Tk):
             font=("Consolas", 9, "bold"),
         )
         self.theme_menu.pack(side="left")
-        self.theme_menu.bind("<<ComboboxSelected>>", lambda e: self.apply_theme())
+        self.theme_menu.bind("<<ComboboxSelected>>", lambda e: (self.apply_theme(), self._save_app_prefs()))
 
         self.update_btn = self._make_btn(right_hdr, "UPDATES", self.open_update_dialog)
         self.update_btn.pack(side="left", padx=(8, 0))
@@ -450,7 +526,7 @@ class DiskSpriteApp(tk.Tk):
             relief="ridge", bd=2, padx=8, pady=4, cursor="hand2",
         )
         btn.label = text
-        btn.danger = text in ("PURGE SELECTED", "DELETE SELECTED")
+        btn.danger = text in ("PURGE SELECTED", "DELETE SELECTED", "DELETE MARKED", "VERIFY & DELETE ROLLBACK")
         return btn
 
     def _pick_dir(self, entry):
@@ -459,66 +535,95 @@ class DiskSpriteApp(tk.Tk):
             entry.delete(0, "end")
             entry.insert(0, path)
 
+    def _start_bg_worker(self, fn):
+        """Run *fn* in a daemon thread while keeping the main-thread UI queue poller active."""
+        self.hogs_active_workers += 1
+        self._ensure_hogs_poller()
+
+        def runner():
+            try:
+                fn()
+            finally:
+                def done():
+                    self.hogs_active_workers = max(0, self.hogs_active_workers - 1)
+                self.hogs_queue.put(done)
+
+        threading.Thread(target=runner, daemon=True).start()
+
     # ---------- Tab 1: CLEAN (Deep Cache Presets) ----------
     def _build_clean_tab(self):
-        top = tk.Frame(self.tab_clean, padx=12, pady=8)
-        top.pack(fill="x")
+        top = tk.Frame(self.tab_clean)
+        top.pack(fill="x", padx=12, pady=8)
         tk.Label(top, text="DEEP CACHE & JUNK PRESETS", font=("Consolas", 11, "bold")).pack(side="left")
         self._make_btn(top, "PURGE SELECTED", self.purge_junk).pack(side="right", padx=4)
         self._make_btn(top, "SCAN PRESETS", self.scan_junk).pack(side="right", padx=4)
 
-        presets = tk.Frame(self.tab_clean, padx=12, pady=4)
-        presets.pack(fill="x")
-        self.chk_temp = tk.BooleanVar(value=True)
-        self.chk_recycle = tk.BooleanVar(value=False)
-        self.chk_winupd = tk.BooleanVar(value=False)
-        self.chk_shaders = tk.BooleanVar(value=False)
-        self.chk_dev = tk.BooleanVar(value=False)
+        presets = tk.Frame(self.tab_clean)
+        presets.pack(fill="x", padx=12, pady=4)
+        self.clean_vars: dict[str, tk.BooleanVar] = {}
+        self.clean_chks: dict[str, tk.Checkbutton] = {}
+        self.clean_base_labels: dict[str, str] = {}
 
-        for text, var in (
-            ("Temp Folders", self.chk_temp),
-            ("Recycle Bin", self.chk_recycle),
-            ("Win Update Cache", self.chk_winupd),
-            ("GPU Shader Cache", self.chk_shaders),
-            ("Dev/AI Caches (pip/Gradle/HF)", self.chk_dev),
-        ):
-            tk.Checkbutton(presets, text=text, variable=var, font=("Consolas", 9, "bold")).pack(side="left", padx=8)
+        for idx, preset in enumerate(CLEAN_PRESETS):
+            var = tk.BooleanVar(value=preset.default_on)
+            self.clean_vars[preset.key] = var
+            self.clean_base_labels[preset.key] = preset.label
+            chk = tk.Checkbutton(presets, text=preset.label, variable=var, font=("Consolas", 9, "bold"), anchor="w")
+            chk.grid(row=idx // 4, column=idx % 4, sticky="w", padx=8, pady=2)
+            self.clean_chks[preset.key] = chk
+        for col in range(4):
+            presets.columnconfigure(col, weight=1)
+
+        # Backwards-compatible aliases
+        self.chk_temp = self.clean_vars["temp"]
+        self.chk_recycle = self.clean_vars["recycle"]
+        self.chk_winupd = self.clean_vars["winupd"]
+        self.chk_shaders = self.clean_vars["shaders"]
+        self.chk_dev = self.clean_vars["dev"]
 
         self.clean_log = tk.Text(self.tab_clean, font=("Consolas", 10), bd=2, relief="sunken")
         self.clean_log.pack(fill="both", expand=True, padx=12, pady=(4, 12))
-        self.junk_files = []
-
-    def _selected_clean_dirs(self) -> list[Path]:
-        dirs = []
-        local = Path(os.environ.get("LOCALAPPDATA", ""))
-        home = Path.home()
-        if self.chk_temp.get():
-            dirs += [Path(tempfile.gettempdir()), Path(os.environ.get("WINDIR", "C:\\Windows")) / "Temp"]
-        if self.chk_winupd.get():
-            dirs.append(Path(os.environ.get("WINDIR", "C:\\Windows")) / "SoftwareDistribution" / "Download")
-        if self.chk_shaders.get():
-            dirs += [local / "AMD" / "DxCache", local / "NVIDIA" / "DXCache", local / "D3DSCache"]
-        if self.chk_dev.get():
-            dirs += [local / "pip" / "Cache", home / ".gradle" / "caches", home / ".cache" / "huggingface" / "hub"]
-        return [d for d in dirs if d.exists()]
+        self.junk_files: list[Path] = []
 
     def scan_junk(self):
+        selected = [p.key for p in CLEAN_PRESETS if self.clean_vars[p.key].get()]
         self.clean_log.delete("1.0", "end")
         self.junk_files.clear()
-        total = 0
-        for folder in self._selected_clean_dirs():
-            self.clean_log.insert("end", f">> SCANNING: {folder}\n")
-            for item in folder.glob("*"):
-                try:
-                    size = item.stat().st_size if item.is_file() else 0
-                    self.junk_files.append(item)
-                    total += size
-                except Exception:
-                    pass
-        if self.chk_recycle.get():
-            self.clean_log.insert("end", ">> QUEUED: Windows Recycle Bin\n")
-        self.clean_log.insert("end", f"\nFOUND {len(self.junk_files)} ITEMS // EST. {format_bytes(total)}\n")
-        self.status_var.set(f"CLEAN SCAN COMPLETE: {len(self.junk_files)} ITEMS")
+        for key, chk in self.clean_chks.items():
+            chk.configure(text=self.clean_base_labels[key])
+        if not selected:
+            self.clean_log.insert("end", ">> SELECT AT LEAST ONE PRESET TO SCAN.\n")
+            return
+        self.clean_log.insert("end", ">> SCANNING SELECTED CACHE PRESETS...\n")
+        self.status_var.set("SCANNING DEEP CACHE PRESETS...")
+
+        def finish(results):
+            total = 0
+            for preset in CLEAN_PRESETS:
+                if preset.key not in results:
+                    continue
+                res = results[preset.key]
+                if preset.key == "recycle":
+                    self.clean_log.insert("end", ">> QUEUED: Windows Recycle Bin\n")
+                    self.clean_chks[preset.key].configure(text=f"{preset.label} (queued)")
+                    continue
+                self.junk_files.extend(res.items)
+                total += res.total_bytes
+                sz_lbl = format_bytes(res.total_bytes).strip()
+                self.clean_chks[preset.key].configure(text=f"{preset.label} ({sz_lbl})")
+                self.clean_log.insert(
+                    "end",
+                    f">> {preset.label.upper()}: {len(res.items):,} items // {sz_lbl} ({len(res.folders_checked)} folder(s))\n",
+                )
+            self.clean_log.insert("end", f"\nTOTAL RECLAIMABLE: {len(self.junk_files):,} ITEMS // EST. {format_bytes(total).strip()}\n")
+            self.status_var.set(f"CLEAN SCAN COMPLETE: {len(self.junk_files):,} ITEMS ({format_bytes(total).strip()})")
+            self.beep(1040, 40)
+
+        def worker():
+            res = scan_clean_presets(selected)
+            self.hogs_queue.put(lambda r=res: finish(r))
+
+        self._start_bg_worker(worker)
 
     def purge_junk(self):
         if self.dry_run.get():
@@ -526,22 +631,30 @@ class DiskSpriteApp(tk.Tk):
                                          f"{' + RECYCLE BIN' if self.chk_recycle.get() else ''}.\n")
             self.status_var.set("DRY RUN: NO FILES DELETED")
             return
-        removed = 0
-        for item in list(self.junk_files):
-            try:
-                if item.is_file() or item.is_symlink():
-                    item.unlink()
-                elif item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-                removed += 1
-            except Exception:
-                pass
-        if self.chk_recycle.get():
-            subprocess.run(["powershell", "-NoProfile", "-Command", "Clear-RecycleBin -Force -ErrorAction SilentlyContinue"], capture_output=True)
-            self.clean_log.insert("end", ">> EMPTIED RECYCLE BIN.\n")
-        self.clean_log.insert("end", f"\n>> PURGED {removed} ITEMS.\n")
-        self.status_var.set(f"PURGE COMPLETE: {removed} ITEMS REMOVED")
-        self.beep(1100, 60)
+        items = list(self.junk_files)
+        empty_recycle = bool(self.chk_recycle.get())
+        self.status_var.set("PURGING SELECTED CACHES...")
+
+        def finish(removed, failed_count, emptied_bin):
+            self.junk_files.clear()
+            if emptied_bin:
+                self.clean_log.insert("end", ">> EMPTIED RECYCLE BIN.\n")
+            self.clean_log.insert("end", f"\n>> PURGED {removed:,} ITEMS" + (f" ({failed_count:,} locked/skipped)" if failed_count else "") + ".\n")
+            self.status_var.set(f"PURGE COMPLETE: {removed:,} ITEMS REMOVED")
+            self.beep(1100, 60)
+
+        def worker():
+            rep = delete_paths(items, dry_run=False, use_recycle_bin=False)
+            emptied = False
+            if empty_recycle and sys.platform == "win32":
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", "Clear-RecycleBin -Force -ErrorAction SilentlyContinue"],
+                    capture_output=True,
+                )
+                emptied = True
+            self.hogs_queue.put(lambda r=len(rep.deleted), f=len(rep.failed), e=emptied: finish(r, f, e))
+
+        self._start_bg_worker(worker)
 
     # ---------- Tab 2: WARP ----------
     def _build_warp_tab(self):
@@ -591,7 +704,7 @@ class DiskSpriteApp(tk.Tk):
         def finish(backup):
             try:
                 if record is None:
-                    self.warp_records.append({"source": str(src), "target": str(target)})
+                    self.warp_records.append({"source": str(src), "target": str(target), "backup": str(backup)})
                 else:
                     self.warp_records.remove(record)
                 self._save_warp_db()
@@ -609,11 +722,11 @@ class DiskSpriteApp(tk.Tk):
             try:
                 backup = transfer(src, target, journal, undo=record is not None)
             except Exception as exc:
-                self.after(0, messagebox.showerror, "Move stopped", str(exc))
+                self.hogs_queue.put(lambda e=exc: messagebox.showerror("Move stopped", str(e)))
                 return
-            self.after(0, finish, backup)
+            self.hogs_queue.put(lambda b=backup: finish(b))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_bg_worker(worker)
 
     # ---------- Tab 3: OPTIMIZE ----------
     def _build_optimize_tab(self):
@@ -649,18 +762,37 @@ class DiskSpriteApp(tk.Tk):
     HOGS_CHILD_BATCH = 250
     HOGS_MORE_BATCH = 500
 
+    HOGS_MIN_SIZE_OPTIONS = (
+        ("Any size", 0),
+        ("10 MB+", 10 * 1024 * 1024),
+        ("100 MB+", 100 * 1024 * 1024),
+        ("500 MB+", 500 * 1024 * 1024),
+        ("1 GB+", 1024 * 1024 * 1024),
+    )
+    HOGS_AGE_OPTIONS = (
+        ("Any age", 0),
+        ("30+ days old", 30),
+        ("90+ days old", 90),
+        ("180+ days old", 180),
+        ("1+ year old", 365),
+    )
+
     def _build_hogs_tab(self):
         drive_bar = tk.Frame(self.tab_hogs)
-        drive_bar.pack(fill="x", padx=12, pady=(10, 4))
+        drive_bar.pack(fill="x", padx=12, pady=(8, 3))
         tk.Label(drive_bar, text="DRIVE:", font=("Consolas", 10, "bold")).pack(side="left", padx=(0, 6))
         self.hogs_drive_var = tk.StringVar()
         self.hogs_drive_combo = ttk.Combobox(
-            drive_bar, textvariable=self.hogs_drive_var, state="readonly", width=36, font=("Consolas", 9, "bold")
+            drive_bar, textvariable=self.hogs_drive_var, state="readonly", width=34, font=("Consolas", 9, "bold")
         )
         self.hogs_drive_combo.pack(side="left", padx=(0, 6))
         self._make_btn(drive_bar, "SCAN WHOLE DRIVE", self.scan_whole_drive).pack(side="left", padx=4)
         self.hogs_expand_chk = tk.Checkbutton(
-            drive_bar, text="Expand all folders", variable=self.hogs_auto_expand, font=("Consolas", 9, "bold")
+            drive_bar,
+            text="Expand all folders",
+            variable=self.hogs_auto_expand,
+            command=self._save_app_prefs,
+            font=("Consolas", 9, "bold"),
         )
         self.hogs_expand_chk.pack(side="left", padx=(8, 4))
         self.hogs_stop_btn = self._make_btn(drive_bar, "STOP", self.stop_hogs_operation)
@@ -668,28 +800,73 @@ class DiskSpriteApp(tk.Tk):
         self.hogs_stop_btn.pack(side="right", padx=4)
 
         path_bar = tk.Frame(self.tab_hogs)
-        path_bar.pack(fill="x", padx=12, pady=4)
+        path_bar.pack(fill="x", padx=12, pady=3)
         tk.Label(path_bar, text="FOLDER:", font=("Consolas", 10, "bold")).pack(side="left", padx=(0, 6))
-        self.hogs_dir = tk.Entry(path_bar, width=48, font=("Consolas", 10))
-        self.hogs_dir.insert(0, str(Path.home()))
+        self.hogs_dir = tk.Entry(path_bar, width=44, font=("Consolas", 10))
+        self.hogs_dir.insert(0, self.app_settings.get("hogs_dir") or str(Path.home()))
         self.hogs_dir.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self._make_btn(path_bar, "BROWSE", lambda: self._pick_dir(self.hogs_dir)).pack(side="left", padx=4)
-        self._make_btn(path_bar, "SCAN FOLDER", self.scan_hogs).pack(side="left", padx=4)
-        self._make_btn(path_bar, "EXPORT LOG", self.export_hogs_report).pack(side="right", padx=4)
+        self._make_btn(path_bar, "BROWSE", lambda: self._pick_dir(self.hogs_dir)).pack(side="left", padx=3)
+        self._make_btn(path_bar, "SCAN FOLDER", self.scan_hogs).pack(side="left", padx=3)
+        self._make_btn(path_bar, "SAVE SNAPSHOT", self.save_hogs_snapshot).pack(side="right", padx=3)
+        self._make_btn(path_bar, "COMPARE SNAPSHOT", self.compare_hogs_snapshot).pack(side="right", padx=3)
+        self._make_btn(path_bar, "EXPORT LOG", self.export_hogs_report).pack(side="right", padx=3)
+
+        filter_bar = tk.Frame(self.tab_hogs)
+        filter_bar.pack(fill="x", padx=12, pady=3)
+        tk.Label(filter_bar, text="FILTER:", font=("Consolas", 9, "bold")).pack(side="left", padx=(0, 4))
+        self.hogs_search_var = tk.StringVar()
+        self.hogs_search_entry = tk.Entry(filter_bar, textvariable=self.hogs_search_var, width=22, font=("Consolas", 9))
+        self.hogs_search_entry.pack(side="left", padx=(0, 6))
+        self.hogs_search_entry.bind("<Return>", lambda e: self.apply_hogs_filters())
+
+        self.hogs_min_size_var = tk.StringVar(value=self.HOGS_MIN_SIZE_OPTIONS[0][0])
+        self.hogs_min_size_combo = ttk.Combobox(
+            filter_bar,
+            textvariable=self.hogs_min_size_var,
+            values=[lbl for lbl, _ in self.HOGS_MIN_SIZE_OPTIONS],
+            state="readonly",
+            width=11,
+            font=("Consolas", 9),
+        )
+        self.hogs_min_size_combo.pack(side="left", padx=3)
+        self.hogs_min_size_combo.bind("<<ComboboxSelected>>", lambda e: self.apply_hogs_filters())
+
+        self.hogs_age_var = tk.StringVar(value=self.HOGS_AGE_OPTIONS[0][0])
+        self.hogs_age_combo = ttk.Combobox(
+            filter_bar,
+            textvariable=self.hogs_age_var,
+            values=[lbl for lbl, _ in self.HOGS_AGE_OPTIONS],
+            state="readonly",
+            width=14,
+            font=("Consolas", 9),
+        )
+        self.hogs_age_combo.pack(side="left", padx=3)
+        self.hogs_age_combo.bind("<<ComboboxSelected>>", lambda e: self.apply_hogs_filters())
+
+        self._make_btn(filter_bar, "APPLY", self.apply_hogs_filters).pack(side="left", padx=3)
+        self._make_btn(filter_bar, "CLEAR", self.clear_hogs_filters).pack(side="left", padx=3)
+
+        self._make_btn(filter_bar, "TREEMAP", lambda: self.set_hogs_view("treemap")).pack(side="right", padx=3)
+        self._make_btn(filter_bar, "TOP 100 FILES", lambda: self.set_hogs_view("top_files")).pack(side="right", padx=3)
+        self._make_btn(filter_bar, "TREE", lambda: self.set_hogs_view("tree")).pack(side="right", padx=3)
 
         act_bar = tk.Frame(self.tab_hogs)
-        act_bar.pack(fill="x", padx=12, pady=(2, 6))
-        self._make_btn(act_bar, "EXPAND ALL", self.expand_all_hogs).pack(side="left", padx=(0, 4))
-        self._make_btn(act_bar, "COLLAPSE ALL", self.collapse_all_hogs).pack(side="left", padx=4)
-        self._make_btn(act_bar, "RESCAN FOLDER", self.rescan_selected_hogs).pack(side="left", padx=4)
-        self._make_btn(act_bar, "OPEN EXPLORER", self.open_selected_hogs_in_explorer).pack(side="left", padx=4)
-        self._make_btn(act_bar, "DELETE SELECTED", self.delete_selected_hogs).pack(side="right", padx=4)
+        act_bar.pack(fill="x", padx=12, pady=(2, 5))
+        self._make_btn(act_bar, "EXPAND ALL", self.expand_all_hogs).pack(side="left", padx=(0, 3))
+        self._make_btn(act_bar, "COLLAPSE ALL", self.collapse_all_hogs).pack(side="left", padx=3)
+        self._make_btn(act_bar, "RESCAN FOLDER", self.rescan_selected_hogs).pack(side="left", padx=3)
+        self._make_btn(act_bar, "WARP FOLDER", self.warp_selected_hogs_folder).pack(side="left", padx=3)
+        self._make_btn(act_bar, "OPEN EXPLORER", self.open_selected_hogs_in_explorer).pack(side="left", padx=3)
+        self._make_btn(act_bar, "DELETE SELECTED", self.delete_selected_hogs).pack(side="right", padx=3)
 
-        tree_wrap = tk.Frame(self.tab_hogs)
-        tree_wrap.pack(fill="both", expand=True, padx=12)
+        self.hogs_body = tk.Frame(self.tab_hogs)
+        self.hogs_body.pack(fill="both", expand=True, padx=12)
+
+        self.hogs_tree_wrap = tk.Frame(self.hogs_body)
+        self.hogs_tree_wrap.pack(fill="both", expand=True)
 
         self.hogs_tree = ttk.Treeview(
-            tree_wrap,
+            self.hogs_tree_wrap,
             columns=("size", "share", "items", "type"),
             selectmode="extended",
             style="Hogs.Treeview",
@@ -706,15 +883,32 @@ class DiskSpriteApp(tk.Tk):
         self.hogs_tree.column("items", width=105, minwidth=80, stretch=False, anchor="e")
         self.hogs_tree.column("type", width=105, minwidth=75, stretch=False, anchor="w")
 
-        yscroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.hogs_tree.yview, style="Hogs.Vertical.TScrollbar")
-        xscroll = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.hogs_tree.xview, style="Hogs.Horizontal.TScrollbar")
+        yscroll = ttk.Scrollbar(self.hogs_tree_wrap, orient="vertical", command=self.hogs_tree.yview, style="Hogs.Vertical.TScrollbar")
+        xscroll = ttk.Scrollbar(self.hogs_tree_wrap, orient="horizontal", command=self.hogs_tree.xview, style="Hogs.Horizontal.TScrollbar")
         self.hogs_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
 
         self.hogs_tree.grid(row=0, column=0, sticky="nsew")
         yscroll.grid(row=0, column=1, sticky="ns")
         xscroll.grid(row=1, column=0, sticky="ew")
-        tree_wrap.rowconfigure(0, weight=1)
-        tree_wrap.columnconfigure(0, weight=1)
+        self.hogs_tree_wrap.rowconfigure(0, weight=1)
+        self.hogs_tree_wrap.columnconfigure(0, weight=1)
+
+        # Retro Treemap view (shown when hogs_view_mode == "treemap")
+        self.hogs_treemap_wrap = tk.Frame(self.hogs_body)
+        tm_bar = tk.Frame(self.hogs_treemap_wrap)
+        tm_bar.pack(fill="x", pady=(0, 4))
+        self.hogs_treemap_path_var = tk.StringVar(value="Treemap: Run a scan first.")
+        tk.Label(tm_bar, textvariable=self.hogs_treemap_path_var, anchor="w", font=("Consolas", 9, "bold")).pack(
+            side="left", fill="x", expand=True
+        )
+        self._make_btn(tm_bar, "UP ONE LEVEL", self.treemap_up).pack(side="right", padx=3)
+        self._make_btn(tm_bar, "SHOW IN TREE", self.treemap_show_in_tree).pack(side="right", padx=3)
+
+        self.hogs_treemap_canvas = tk.Canvas(self.hogs_treemap_wrap, highlightthickness=2, bd=0, cursor="hand2")
+        self.hogs_treemap_canvas.pack(fill="both", expand=True)
+        self.hogs_treemap_canvas.bind("<Configure>", lambda e: self._draw_hogs_treemap())
+        self.hogs_treemap_canvas.bind("<Motion>", self._on_treemap_hover)
+        self.hogs_treemap_canvas.bind("<Button-1>", self._on_treemap_click)
 
         self.hogs_tree.bind("<<TreeviewOpen>>", self._on_hogs_open)
         self.hogs_tree.bind("<<TreeviewSelect>>", self._on_hogs_select)
@@ -726,18 +920,19 @@ class DiskSpriteApp(tk.Tk):
         self.hogs_menu.add_command(label="Expand Subtree", command=self.expand_selected_subtree)
         self.hogs_menu.add_command(label="Collapse Subtree", command=self.collapse_selected_subtree)
         self.hogs_menu.add_separator()
+        self.hogs_menu.add_command(label="Warp to Another Drive...", command=self.warp_selected_hogs_folder)
         self.hogs_menu.add_command(label="Rescan This Folder", command=self.rescan_selected_hogs)
         self.hogs_menu.add_command(label="Open in Explorer", command=self.open_selected_hogs_in_explorer)
         self.hogs_menu.add_separator()
         self.hogs_menu.add_command(label="Delete Selected", command=self.delete_selected_hogs)
 
         info_bar = tk.Frame(self.tab_hogs)
-        info_bar.pack(fill="x", padx=12, pady=(6, 10))
+        info_bar.pack(fill="x", padx=12, pady=(5, 8))
         self.hogs_summary_var = tk.StringVar(
             value="Select a drive or folder and click SCAN WHOLE DRIVE or SCAN FOLDER to analyze the folder tree."
         )
         self.hogs_detail_var = tk.StringVar(
-            value="Tip: Click folder arrows to drill down, use EXPAND ALL to open every folder, or select items and press DELETE."
+            value="Tip: Filter by glob (*.mp4), min size, or age; switch to TOP 100 FILES or TREEMAP; right-click to Warp or Delete."
         )
         self.hogs_summary_lbl = tk.Label(info_bar, textvariable=self.hogs_summary_var, anchor="w", font=("Consolas", 9, "bold"))
         self.hogs_summary_lbl.pack(fill="x")
@@ -950,14 +1145,14 @@ class DiskSpriteApp(tk.Tk):
 
         def drain():
             self.hogs_poll_job = None
-            keep_polling = self.hogs_cancel_event is not None
+            keep_polling = self.hogs_cancel_event is not None or self.hogs_active_workers > 0
             try:
                 while True:
                     callback = self.hogs_queue.get_nowait()
                     callback()
             except queue.Empty:
                 pass
-            if keep_polling or not self.hogs_queue.empty():
+            if keep_polling or self.hogs_active_workers > 0 or not self.hogs_queue.empty():
                 self.hogs_poll_job = self.after(25, drain)
 
         self.hogs_poll_job = self.after(25, drain)
@@ -967,6 +1162,9 @@ class DiskSpriteApp(tk.Tk):
             self.hogs_cancel_event.set()
         self._clear_hogs_tree()
         self.hogs_root = None
+        self.hogs_display_root = None
+        self.hogs_treemap_node = None
+        self._save_app_prefs()
 
         self.hogs_scan_id += 1
         scan_id = self.hogs_scan_id
@@ -1003,21 +1201,11 @@ class DiskSpriteApp(tk.Tk):
                 return
 
             self.hogs_root = result.root
-            root_iid = self._insert_hogs_node("", result.root)
-            if result.root.is_dir:
-                self._populate_hogs_children(root_iid, result.root)
-                self.hogs_tree.item(root_iid, open=True)
-            self.hogs_tree.selection_set(root_iid)
-            self.hogs_tree.focus(root_iid)
+            self.hogs_treemap_node = result.root
             self._update_hogs_summary(result.elapsed_sec, result.cancelled)
-            self._on_hogs_select()
             self._refresh_hogs_drives()
+            self._render_hogs_view(auto_expand=expand_all and result.root.is_dir and not result.cancelled)
             self.beep(1100, 60)
-
-            if expand_all and result.root.is_dir and not result.cancelled:
-                self._expand_tree_from([root_iid])
-            else:
-                self.hogs_stop_btn.configure(state="disabled")
 
         def worker():
             try:
@@ -1220,6 +1408,323 @@ class DiskSpriteApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("OPEN ERROR", str(exc))
 
+    def _current_hogs_filter_params(self) -> tuple[str, int, int]:
+        query = self.hogs_search_var.get().strip() if hasattr(self, "hogs_search_var") else ""
+        size_lbl = self.hogs_min_size_var.get() if hasattr(self, "hogs_min_size_var") else self.HOGS_MIN_SIZE_OPTIONS[0][0]
+        age_lbl = self.hogs_age_var.get() if hasattr(self, "hogs_age_var") else self.HOGS_AGE_OPTIONS[0][0]
+        min_bytes = dict(self.HOGS_MIN_SIZE_OPTIONS).get(size_lbl, 0)
+        min_age_days = dict(self.HOGS_AGE_OPTIONS).get(age_lbl, 0)
+        return query, min_bytes, min_age_days
+
+    def apply_hogs_filters(self):
+        if self.hogs_root is None:
+            return
+        self._render_hogs_view(auto_expand=False)
+
+    def clear_hogs_filters(self):
+        self.hogs_search_var.set("")
+        self.hogs_min_size_var.set(self.HOGS_MIN_SIZE_OPTIONS[0][0])
+        self.hogs_age_var.set(self.HOGS_AGE_OPTIONS[0][0])
+        if self.hogs_root is not None:
+            self._render_hogs_view(auto_expand=False)
+
+    def set_hogs_view(self, mode: str):
+        self.hogs_view_mode = mode
+        if mode == "treemap":
+            self.hogs_tree_wrap.pack_forget()
+            self.hogs_treemap_wrap.pack(fill="both", expand=True)
+            if self.hogs_treemap_node is None and self.hogs_root is not None:
+                self.hogs_treemap_node = self.hogs_root
+            self._draw_hogs_treemap()
+        else:
+            self.hogs_treemap_wrap.pack_forget()
+            self.hogs_tree_wrap.pack(fill="both", expand=True)
+            if self.hogs_root is not None:
+                self._render_hogs_view(auto_expand=False)
+
+    def _render_hogs_view(self, auto_expand: bool = False):
+        if self.hogs_root is None:
+            self._clear_hogs_tree()
+            self._draw_hogs_treemap()
+            return
+        query, min_bytes, min_age_days = self._current_hogs_filter_params()
+        has_filter = bool(query or min_bytes > 0 or min_age_days > 0)
+
+        if self.hogs_view_mode == "treemap":
+            self.hogs_display_root = filter_tree(self.hogs_root, query, min_bytes, min_age_days) if has_filter else self.hogs_root
+            if self.hogs_treemap_node is None or (self.hogs_display_root and self.hogs_display_root.find_by_path(self.hogs_treemap_node.path) is None):
+                self.hogs_treemap_node = self.hogs_display_root
+            self._draw_hogs_treemap()
+            self.hogs_stop_btn.configure(state="disabled")
+            return
+
+        self._clear_hogs_tree()
+        if self.hogs_view_mode == "top_files":
+            self.hogs_tree.heading("#0", text="TOP 100 LARGEST FILES", anchor="w")
+            files = top_largest_files(self.hogs_root, limit=100, query=query, min_bytes=min_bytes, min_age_days=min_age_days)
+            total = self.hogs_root.size_bytes
+            for fnode in files:
+                ext = fnode.path.suffix.lower()
+                kind = f"File ({ext})" if ext else "File"
+                mod_str = datetime.fromtimestamp(fnode.mtime).strftime("%Y-%m-%d") if fnode.mtime > 0 else "—"
+                iid = self.hogs_tree.insert(
+                    "",
+                    "end",
+                    text=str(fnode.path),
+                    values=(format_bytes(fnode.size_bytes).strip(), self._format_share_cell(fnode.size_bytes, total), mod_str, kind),
+                )
+                self.hogs_iid_to_node[iid] = fnode
+                self.hogs_node_to_iid[id(fnode)] = iid
+            self.hogs_detail_var.set(f"TOP LARGEST FILES: Showing {len(files)} file(s)" + (" (filtered)" if has_filter else ""))
+            self.hogs_stop_btn.configure(state="disabled")
+            return
+
+        self.hogs_tree.heading("#0", text="FOLDER / FILE TREE", anchor="w")
+        display_root = filter_tree(self.hogs_root, query, min_bytes, min_age_days) if has_filter else self.hogs_root
+        self.hogs_display_root = display_root
+        if display_root is None:
+            self.hogs_detail_var.set("No files or folders match the current filter.")
+            self.hogs_stop_btn.configure(state="disabled")
+            return
+
+        root_iid = self._insert_hogs_node("", display_root)
+        if display_root.is_dir:
+            self._populate_hogs_children(root_iid, display_root)
+            self.hogs_tree.item(root_iid, open=True)
+        self.hogs_tree.selection_set(root_iid)
+        self.hogs_tree.focus(root_iid)
+        self._on_hogs_select()
+        if (auto_expand or has_filter) and display_root.is_dir:
+            self._expand_tree_from([root_iid])
+        else:
+            self.hogs_stop_btn.configure(state="disabled")
+
+    def warp_selected_hogs_folder(self):
+        target_node = None
+        if self.hogs_view_mode == "treemap" and self.hogs_treemap_node is not None:
+            target_node = self.hogs_treemap_node
+        else:
+            sel = [i for i in self.hogs_tree.selection() if i in self.hogs_iid_to_node]
+            if sel:
+                target_node = self.hogs_iid_to_node[sel[0]]
+        if target_node is None:
+            messagebox.showinfo("WARP FOLDER", "Select a folder in Space Hogs first.")
+            return
+        folder = target_node.path if target_node.is_dir else target_node.path.parent
+        if is_drive_root(folder):
+            messagebox.showerror("WARP FOLDER", "Select a subfolder rather than a drive root.")
+            return
+        self.warp_src.delete(0, "end")
+        self.warp_src.insert(0, str(folder))
+        self.nb.select(self.tab_warp)
+        self.warp_dst.focus_set()
+        self.status_var.set(f"WARP SOURCE PRE-FILLED: {folder}")
+
+    def _draw_hogs_treemap(self):
+        c = self.hogs_treemap_canvas
+        c.delete("all")
+        self.hogs_treemap_rects = []
+        t = THEMES[self.current_theme.get()]
+        retro = t.get("retro", False)
+        c.configure(bg=t["panel"], highlightbackground=t["border"])
+        node = self.hogs_treemap_node or self.hogs_display_root or self.hogs_root
+        if node is None:
+            self.hogs_treemap_path_var.set("Treemap: Run a Space Hogs scan first.")
+            return
+        self.hogs_treemap_path_var.set(f"TREEMAP: {node.path}  ({format_bytes(node.size_bytes).strip()})")
+        w = max(c.winfo_width(), 200)
+        h = max(c.winfo_height(), 160)
+        children = node.children if node.is_dir and node.children else [node]
+        rects = compute_treemap_rects(children, 4, 4, w - 8, h - 8, max_items=45)
+        self.hogs_treemap_rects = rects
+
+        palette = t["accents"] if retro else [t["dim"], t["sweep"], t["panel"], t["scan"]]
+        text_fg = t["fg"]
+        outline_col = t["border"] if retro else t["fg"]
+        font_main = ("Jost", 9, "bold") if retro else ("Consolas", 9, "bold")
+        font_sub = ("Courier Prime", 8) if retro else ("Consolas", 8)
+
+        for rect in rects:
+            fill = palette[rect.color_index % len(palette)]
+            x1, y1, x2, y2 = rect.x + 1, rect.y + 1, rect.x + rect.w - 1, rect.y + rect.h - 1
+            if x2 <= x1 or y2 <= y1:
+                continue
+            c.create_rectangle(x1, y1, x2, y2, fill=fill, outline=outline_col, width=1.5 if retro else 1)
+            bw, bh = x2 - x1, y2 - y1
+            if bw >= 58 and bh >= 24:
+                max_chars = max(4, int((bw - 10) / 7))
+                label = rect.node.name if len(rect.node.name) <= max_chars else rect.node.name[: max_chars - 1] + "…"
+                if rect.node.is_dir:
+                    label = "[D] " + label if not retro else label
+                c.create_text(x1 + 6, y1 + 6, anchor="nw", text=label, fill=text_fg, font=font_main)
+                if bh >= 40:
+                    c.create_text(
+                        x1 + 6,
+                        y1 + 22,
+                        anchor="nw",
+                        text=format_bytes(rect.node.size_bytes).strip(),
+                        fill=text_fg,
+                        font=font_sub,
+                    )
+
+    def _treemap_hit(self, x: float, y: float) -> TreemapRect | None:
+        for rect in self.hogs_treemap_rects:
+            if rect.x <= x <= rect.x + rect.w and rect.y <= y <= rect.y + rect.h:
+                return rect
+        return None
+
+    def _on_treemap_hover(self, event):
+        hit = self._treemap_hit(event.x, event.y)
+        if hit is None:
+            return
+        total = self.hogs_root.size_bytes if self.hogs_root else hit.node.size_bytes
+        pct = (hit.node.size_bytes / total * 100.0) if total > 0 else 0.0
+        kind = "Folder (click to drill in)" if hit.node.is_dir else "File (click to reveal in Tree)"
+        self.hogs_detail_var.set(
+            f"TREEMAP: {hit.node.path}  —  {format_bytes(hit.node.size_bytes).strip()} ({pct:.1f}%) | {kind}"
+        )
+
+    def _on_treemap_click(self, event):
+        hit = self._treemap_hit(event.x, event.y)
+        if hit is None:
+            return
+        if hit.node.is_dir and hit.node.children:
+            self.hogs_treemap_node = hit.node
+            self._draw_hogs_treemap()
+        else:
+            self._focus_path_in_hogs_tree(hit.node.path)
+
+    def treemap_up(self):
+        if self.hogs_treemap_node is not None and self.hogs_treemap_node.parent is not None:
+            self.hogs_treemap_node = self.hogs_treemap_node.parent
+            self._draw_hogs_treemap()
+
+    def treemap_show_in_tree(self):
+        target = self.hogs_treemap_node.path if self.hogs_treemap_node is not None else None
+        self.set_hogs_view("tree")
+        if target is not None:
+            self._focus_path_in_hogs_tree(target)
+
+    def _focus_path_in_hogs_tree(self, target_path: Path):
+        if self.hogs_root is None:
+            return
+        if self.hogs_view_mode != "tree":
+            self.set_hogs_view("tree")
+        display_root = self.hogs_display_root or self.hogs_root
+        target_node = display_root.find_by_path(target_path)
+        if target_node is None:
+            self.clear_hogs_filters()
+            target_node = self.hogs_root.find_by_path(target_path)
+        if target_node is None:
+            return
+        chain: list[SpaceNode] = []
+        cur: SpaceNode | None = target_node
+        while cur is not None:
+            chain.append(cur)
+            cur = cur.parent
+        chain.reverse()
+        for ancestor in chain[:-1]:
+            aid = self.hogs_node_to_iid.get(id(ancestor))
+            if aid and self.hogs_tree.exists(aid):
+                if aid not in self.hogs_populated:
+                    self._populate_hogs_children(aid, ancestor, start=0, limit=len(ancestor.children))
+                self.hogs_tree.item(aid, open=True)
+        tid = self.hogs_node_to_iid.get(id(target_node))
+        if tid and self.hogs_tree.exists(tid):
+            self.hogs_tree.selection_set(tid)
+            self.hogs_tree.focus(tid)
+            self.hogs_tree.see(tid)
+            self._on_hogs_select()
+
+    def save_hogs_snapshot(self):
+        if self.hogs_root is None:
+            messagebox.showinfo("SAVE SNAPSHOT", "Run a Space Hogs scan first.")
+            return
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json",
+            initialfile=f"DiskSprite_Snapshot_{ts}.json",
+            filetypes=[("DiskSprite Snapshot (*.json)", "*.json"), ("All Files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            save_snapshot(self.hogs_root, Path(path))
+            self.status_var.set(f"SNAPSHOT SAVED: {path}")
+            self.beep(1040, 40)
+        except Exception as exc:
+            messagebox.showerror("SNAPSHOT ERROR", str(exc))
+
+    def compare_hogs_snapshot(self):
+        if self.hogs_root is None:
+            messagebox.showinfo("COMPARE SNAPSHOT", "Run a Space Hogs scan first, then compare against an earlier snapshot.")
+            return
+        path = filedialog.askopenfilename(
+            filetypes=[("DiskSprite Snapshot (*.json)", "*.json"), ("All Files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            old_snap = load_snapshot(Path(path))
+            diffs = diff_snapshots(old_snap, self.hogs_root, limit=150)
+        except Exception as exc:
+            messagebox.showerror("COMPARE ERROR", str(exc))
+            return
+
+        t = THEMES[self.current_theme.get()]
+        win = tk.Toplevel(self)
+        win.title("DiskSprite — Drive Growth Diff")
+        win.geometry("820x500")
+        win.configure(bg=t["bg"])
+        created = old_snap.get("created_at", "earlier")
+        hdr = tk.Label(
+            win,
+            text=f"GROWTH SINCE {created}  (vs. {self.hogs_root.path}) — {len(diffs)} changed folder(s)",
+            bg=t["bg"],
+            fg=t["fg"],
+            font=("Consolas", 10, "bold"),
+            anchor="w",
+        )
+        hdr.pack(fill="x", padx=12, pady=(10, 6))
+
+        tv = ttk.Treeview(win, columns=("delta", "old", "new"), style="Hogs.Treeview")
+        tv.heading("#0", text="FOLDER PATH", anchor="w")
+        tv.heading("delta", text="CHANGE", anchor="e")
+        tv.heading("old", text="BEFORE", anchor="e")
+        tv.heading("new", text="NOW", anchor="e")
+        tv.column("#0", width=460, stretch=True)
+        tv.column("delta", width=115, anchor="e", stretch=False)
+        tv.column("old", width=105, anchor="e", stretch=False)
+        tv.column("new", width=105, anchor="e", stretch=False)
+        tv.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+        iid_to_path: dict[str, Path] = {}
+        for entry in diffs:
+            sign = "+" if entry.delta_bytes > 0 else ""
+            iid = tv.insert(
+                "",
+                "end",
+                text=entry.path,
+                values=(
+                    f"{sign}{format_bytes(entry.delta_bytes).strip()}",
+                    format_bytes(entry.old_bytes).strip(),
+                    format_bytes(entry.new_bytes).strip(),
+                ),
+            )
+            iid_to_path[iid] = Path(entry.path)
+
+        def jump():
+            sel = tv.selection()
+            if sel and sel[0] in iid_to_path:
+                self._focus_path_in_hogs_tree(iid_to_path[sel[0]])
+                win.destroy()
+
+        tv.bind("<Double-1>", lambda e: jump())
+        btn_row = tk.Frame(win, bg=t["bg"])
+        btn_row.pack(fill="x", padx=12, pady=(0, 10))
+        tk.Button(btn_row, text="JUMP TO FOLDER IN TREE", command=jump, bg=t["dim"], fg=t["fg"], padx=10, pady=4).pack(side="left")
+        tk.Button(btn_row, text="CLOSE", command=win.destroy, bg=t["panel"], fg=t["fg"], padx=10, pady=4).pack(side="right")
+
     def delete_selected_hogs(self):
         sel = [i for i in self.hogs_tree.selection() if i in self.hogs_iid_to_node]
         if not sel:
@@ -1237,10 +1742,12 @@ class DiskSpriteApp(tk.Tk):
         total_bytes = sum(n.size_bytes for n in targets)
         total_dirs = sum((1 + n.dir_count) for n in targets if n.is_dir)
         total_files = sum(n.file_count for n in targets)
+        recycle = bool(self.use_recycle_bin.get()) and sys.platform == "win32"
 
         if self.dry_run.get():
+            verb = "MOVE TO RECYCLE BIN" if recycle else "DELETE"
             msg = (
-                f"[DRY RUN] WOULD DELETE {len(targets)} item(s) "
+                f"[DRY RUN] WOULD {verb} {len(targets)} item(s) "
                 f"({total_dirs:,} folders, {total_files:,} files, {format_bytes(total_bytes).strip()})"
             )
             self.status_var.set(msg)
@@ -1256,17 +1763,21 @@ class DiskSpriteApp(tk.Tk):
             if critical_hits
             else ""
         )
+        action_title = "CONFIRM MOVE TO RECYCLE BIN" if recycle else "CONFIRM PERMANENT DELETE"
+        action_verb = "Move" if recycle else "Permanently delete"
+        action_suffix = " to the Recycle Bin?" if recycle else "?"
         prompt = (
-            f"Permanently delete {len(targets)} selected item(s)?\n"
+            f"{action_verb} {len(targets)} selected item(s){action_suffix}\n"
             f"Folders: {total_dirs:,}  |  Files: {total_files:,}  |  Size: {format_bytes(total_bytes).strip()}\n\n"
             + "\n".join(preview_lines)
             + warning
         )
-        if not messagebox.askyesno("CONFIRM PERMANENT DELETE", prompt, icon="warning"):
+        if not messagebox.askyesno(action_title, prompt, icon="warning"):
             return
 
-        self.status_var.set(f"DELETING {len(targets)} ITEM(S)...")
+        self.status_var.set(f"{'RECYCLING' if recycle else 'DELETING'} {len(targets)} ITEM(S)...")
         scan_id = self.hogs_scan_id
+        use_filtered = self.hogs_display_root is not None and self.hogs_display_root is not self.hogs_root
 
         def finish(report):
             if scan_id != self.hogs_scan_id:
@@ -1279,14 +1790,20 @@ class DiskSpriteApp(tk.Tk):
                     continue
                 freed += node.size_bytes
                 iid = self.hogs_node_to_iid.get(id(node))
-                if node is self.hogs_root:
+                real_node = self.hogs_root.find_by_path(node.path) if self.hogs_root is not None else None
+                if real_node is self.hogs_root:
                     self._clear_hogs_tree()
                     self.hogs_root = None
+                    self.hogs_display_root = None
+                    self.hogs_treemap_node = None
                 else:
-                    if node.parent is not None:
+                    if real_node is not None and self.hogs_root is not None:
+                        if real_node is node and real_node.parent is not None:
+                            affected_parents.append(real_node.parent)
+                        self.hogs_root.remove_node(real_node)
+                    if use_filtered and node is not real_node and node.parent is not None and self.hogs_display_root is not None:
                         affected_parents.append(node.parent)
-                    if self.hogs_root is not None:
-                        self.hogs_root.remove_node(node)
+                        self.hogs_display_root.remove_node(node)
                     if iid and self.hogs_tree.exists(iid):
                         self._forget_hogs_subtree(iid)
                         self.hogs_tree.delete(iid)
@@ -1311,28 +1828,27 @@ class DiskSpriteApp(tk.Tk):
                 if id(parent) not in seen_parents:
                     seen_parents.add(id(parent))
                     self._refresh_hogs_ancestors_and_shares(parent)
+            if self.hogs_view_mode == "treemap":
+                self._draw_hogs_treemap()
             self._update_hogs_summary()
             self._on_hogs_select()
             self._refresh_hogs_drives()
             self.beep(1100, 60)
 
-            summary = f"DELETED {len(report.deleted)} ITEM(S) — FREED {format_bytes(freed).strip()}"
+            verb_done = "RECYCLED" if report.recycled else "DELETED"
+            summary = f"{verb_done} {len(report.deleted)} ITEM(S) — FREED {format_bytes(freed).strip()}"
             if report.failed:
                 summary += f" ({len(report.failed)} failed)"
                 err_lines = "\n".join(f"• {p}: {e}" for p, e in report.failed[:8])
-                messagebox.showwarning("PARTIAL DELETE", f"Some items could not be deleted:\n\n{err_lines}")
+                messagebox.showwarning("PARTIAL DELETE", f"Some items could not be removed:\n\n{err_lines}")
             self.status_var.set(summary)
             self.hogs_detail_var.set(summary)
 
-        done_flag = threading.Event()
-        self.hogs_cancel_event = done_flag
-        self._ensure_hogs_poller()
-
         def worker():
-            report = delete_paths([n.path for n in targets], dry_run=False)
-            self.hogs_queue.put(lambda rep=report: (setattr(self, "hogs_cancel_event", None), finish(rep)))
+            report = delete_paths([n.path for n in targets], dry_run=False, use_recycle_bin=recycle)
+            self.hogs_queue.put(lambda rep=report: finish(rep))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_bg_worker(worker)
 
     def export_hogs_report(self):
         if self.hogs_root is None:
@@ -1340,23 +1856,131 @@ class DiskSpriteApp(tk.Tk):
             return
         self._export_text(format_tree_report(self.hogs_root, max_depth=6), "SpaceHogs")
 
-    # ---------- Tab 5: UNWARP ----------
+    # ---------- Tab 5: UNWARP & ROLLBACK RECOVERY ----------
     def _build_unwarp_tab(self):
-        top = tk.Frame(self.tab_unwarp, padx=12, pady=10)
-        top.pack(fill="x")
-        tk.Label(top, text="ACTIVE WARPED JUNCTIONS", font=("Consolas", 10, "bold")).pack(side="left")
-        self._make_btn(top, "EXPORT LOG", lambda: self._export_text("\n".join(self.unwarp_list.get(0, "end")), "Unwarp")).pack(side="right", padx=4)
-        self._make_btn(top, "REFRESH", self.refresh_unwarp_list).pack(side="right", padx=4)
-        self._make_btn(top, "UNWARP SELECTED", self.run_unwarp).pack(side="right", padx=4)
+        self.recovery_banner = tk.Frame(self.tab_unwarp)
+        self.recovery_var = tk.StringVar(value="")
+        self.recovery_lbl = tk.Label(self.recovery_banner, textvariable=self.recovery_var, anchor="w", font=("Consolas", 9, "bold"))
+        self.recovery_lbl.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self._make_btn(self.recovery_banner, "INSPECT RECOVERY", self.inspect_pending_recovery).pack(side="right", padx=3)
+        self._make_btn(self.recovery_banner, "ARCHIVE RESOLVED JOURNAL", self.archive_pending_recovery).pack(side="right", padx=3)
+
+        top = tk.Frame(self.tab_unwarp)
+        top.pack(fill="x", padx=12, pady=10)
+        tk.Label(top, text="ACTIVE WARPED JUNCTIONS & ROLLBACK BACKUPS", font=("Consolas", 10, "bold")).pack(side="left")
+        self._make_btn(top, "EXPORT LOG", lambda: self._export_text("\n".join(self.unwarp_list.get(0, "end")), "Unwarp")).pack(side="right", padx=3)
+        self._make_btn(top, "REFRESH", self.refresh_unwarp_list).pack(side="right", padx=3)
+        self._make_btn(top, "VERIFY & DELETE ROLLBACK", self.delete_selected_rollback).pack(side="right", padx=3)
+        self._make_btn(top, "UNWARP SELECTED", self.run_unwarp).pack(side="right", padx=3)
 
         self.unwarp_list = tk.Listbox(self.tab_unwarp, font=("Consolas", 10), bd=2, relief="sunken")
         self.unwarp_list.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.warp_statuses = []
         self.refresh_unwarp_list()
 
     def refresh_unwarp_list(self):
+        journal = WARP_DB.with_suffix(".pending.json")
+        pending = load_pending_journal(journal)
+        if pending is not None:
+            self.recovery_var.set(
+                f"!! INTERRUPTED MOVE DETECTED ({journal.name}): {pending.get('source')} -> {pending.get('target')}"
+            )
+            if not self.recovery_banner.winfo_ismapped():
+                self.recovery_banner.pack(fill="x", padx=12, pady=(8, 0), before=self.unwarp_list.master.winfo_children()[1])
+        elif self.recovery_banner.winfo_ismapped():
+            self.recovery_banner.pack_forget()
+
         self.unwarp_list.delete(0, "end")
-        for rec in self.warp_records:
-            self.unwarp_list.insert("end", f"{rec['source']}  <==>  {rec['target']}")
+        self.warp_statuses = inspect_warp_records(self.warp_records)
+        for st in self.warp_statuses:
+            bak_info = (
+                f"  |  ROLLBACK BACKUP: {st.backup.name} ({format_bytes(st.backup_bytes).strip()})"
+                if st.backup_exists and st.backup is not None
+                else ("  |  Backup cleaned" if st.backup else "")
+            )
+            health = "" if st.target_exists else "  [!! TARGET MISSING]"
+            self.unwarp_list.insert("end", f"{st.source}  <==>  {st.target}{bak_info}{health}")
+
+    def inspect_pending_recovery(self):
+        journal = WARP_DB.with_suffix(".pending.json")
+        pending = load_pending_journal(journal)
+        if pending is None:
+            messagebox.showinfo("RECOVERY", "No pending interrupted move journal found.")
+            return
+        details = (
+            f"Pending journal: {journal.resolve()}\n\n"
+            f"Source:   {pending.get('source', 'N/A')}\n"
+            f"Target:   {pending.get('target', 'N/A')}\n"
+            f"Rollback: {pending.get('backup', 'N/A')}\n\n"
+            "Guidance:\n"
+            "1. Preserve all copies until you verify your files.\n"
+            "2. If source is missing during a forward move, rename the rollback folder back to source.\n"
+            "3. Once reconciled, click ARCHIVE RESOLVED JOURNAL to re-enable Warp moves."
+        )
+        messagebox.showinfo("WARP RECOVERY ASSISTANT", details)
+
+    def archive_pending_recovery(self):
+        journal = WARP_DB.with_suffix(".pending.json")
+        if not journal.exists():
+            return
+        if not messagebox.askyesno(
+            "ARCHIVE PENDING JOURNAL",
+            f"Confirm you have verified and reconciled your folders before archiving:\n{journal.resolve()}",
+        ):
+            return
+        try:
+            archived = archive_pending_journal(journal)
+            self.status_var.set(f"ARCHIVED RECOVERY JOURNAL: {archived.name}")
+            self.refresh_unwarp_list()
+        except Exception as exc:
+            messagebox.showerror("ARCHIVE ERROR", str(exc))
+
+    def delete_selected_rollback(self):
+        sel = self.unwarp_list.curselection()
+        if not sel:
+            messagebox.showinfo("ROLLBACK CLEANUP", "Select a warped junction entry first.")
+            return
+        idx = sel[0]
+        if idx >= len(self.warp_statuses):
+            return
+        st = self.warp_statuses[idx]
+        if not st.backup_exists or st.backup is None:
+            messagebox.showinfo("NO ROLLBACK COPY", "No retained rollback backup folder exists for this entry.")
+            return
+        if not st.target_exists:
+            messagebox.showerror(
+                "TARGET NOT VERIFIED",
+                f"Refusing to remove rollback backup because target folder was not found:\n{st.target}",
+            )
+            return
+        if self.dry_run.get():
+            self.status_var.set(f"[DRY RUN] WOULD REMOVE ROLLBACK COPY: {st.backup} ({format_bytes(st.backup_bytes).strip()})")
+            return
+        recycle = bool(self.use_recycle_bin.get()) and sys.platform == "win32"
+        verb = "Move rollback copy to Recycle Bin" if recycle else "Permanently delete rollback copy"
+        if not messagebox.askyesno(
+            "VERIFY & DELETE ROLLBACK",
+            f"Target verified at:\n{st.target}\n\n{verb}?\n{st.backup}\nSize: {format_bytes(st.backup_bytes).strip()}",
+            icon="warning",
+        ):
+            return
+
+        def finish(rep):
+            if rep.deleted:
+                st.record.pop("backup", None)
+                self._save_warp_db()
+                self.refresh_unwarp_list()
+                self.status_var.set(f"ROLLBACK REMOVED — FREED {format_bytes(st.backup_bytes).strip()}")
+                self.beep(1100, 60)
+            else:
+                err = rep.failed[0][1] if rep.failed else "Unknown error"
+                messagebox.showerror("ROLLBACK DELETE FAILED", err)
+
+        def worker():
+            rep = delete_paths([st.backup], dry_run=False, use_recycle_bin=recycle)
+            self.hogs_queue.put(lambda r=rep: finish(r))
+
+        self._start_bg_worker(worker)
 
     def run_unwarp(self):
         sel = self.unwarp_list.curselection()
@@ -1371,90 +1995,196 @@ class DiskSpriteApp(tk.Tk):
 
         self._move_folder(src, tgt, rec)
 
-    # ---------- Tab 6: DUPLICATE FILE HUNTER ----------
+    # ---------- Tab 6: GROUPED DUPLICATE FILE HUNTER ----------
     def _build_dupes_tab(self):
-        top = tk.Frame(self.tab_dupes, padx=12, pady=10)
-        top.pack(fill="x")
+        top = tk.Frame(self.tab_dupes)
+        top.pack(fill="x", padx=12, pady=(10, 4))
         self.dupes_dir = tk.Entry(top, width=44, font=("Consolas", 10))
-        self.dupes_dir.insert(0, str(Path.home() / "Downloads"))
-        self.dupes_dir.pack(side="left", padx=(0, 8))
-        self._make_btn(top, "BROWSE", lambda: self._pick_dir(self.dupes_dir)).pack(side="left", padx=4)
-        self._make_btn(top, "SCAN DUPES", self.scan_dupes).pack(side="left", padx=4)
-        self._make_btn(top, "DELETE SELECTED", self.delete_selected_dupes).pack(side="right", padx=4)
+        self.dupes_dir.insert(0, self.app_settings.get("dupes_dir") or str(Path.home() / "Downloads"))
+        self.dupes_dir.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._make_btn(top, "BROWSE", lambda: self._pick_dir(self.dupes_dir)).pack(side="left", padx=3)
+        self._make_btn(top, "SCAN DUPES", self.scan_dupes).pack(side="left", padx=3)
+        self.dupes_stop_btn = self._make_btn(top, "STOP", self.stop_dupes_scan)
+        self.dupes_stop_btn.configure(state="disabled")
+        self.dupes_stop_btn.pack(side="left", padx=3)
 
-        self.dupes_list = tk.Listbox(self.tab_dupes, selectmode="extended", font=("Consolas", 9), bd=2, relief="sunken")
-        self.dupes_list.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        smart_bar = tk.Frame(self.tab_dupes)
+        smart_bar.pack(fill="x", padx=12, pady=(0, 6))
+        tk.Label(smart_bar, text="SMART SELECT:", font=("Consolas", 9, "bold")).pack(side="left", padx=(0, 4))
+        self._make_btn(smart_bar, "KEEP NEWEST", lambda: self.apply_dupe_strategy("keep_newest")).pack(side="left", padx=3)
+        self._make_btn(smart_bar, "KEEP OLDEST", lambda: self.apply_dupe_strategy("keep_oldest")).pack(side="left", padx=3)
+        self._make_btn(smart_bar, "KEEP SHORTEST", lambda: self.apply_dupe_strategy("keep_shortest_path")).pack(side="left", padx=3)
+        self._make_btn(smart_bar, "CLEAR MARKS", self.clear_dupe_marks).pack(side="left", padx=3)
+        self._make_btn(smart_bar, "DELETE MARKED", self.delete_selected_dupes).pack(side="right", padx=3)
+
+        wrap = tk.Frame(self.tab_dupes)
+        wrap.pack(fill="both", expand=True, padx=12, pady=(0, 4))
+        self.dupes_tree = ttk.Treeview(wrap, columns=("status", "size", "modified"), selectmode="extended", style="Hogs.Treeview")
+        self.dupes_tree.heading("#0", text="DUPLICATE GROUP / FILE PATH (Double-click or Space to toggle mark)", anchor="w")
+        self.dupes_tree.heading("status", text="ACTION", anchor="center")
+        self.dupes_tree.heading("size", text="SIZE", anchor="e")
+        self.dupes_tree.heading("modified", text="MODIFIED", anchor="w")
+        self.dupes_tree.column("#0", width=560, stretch=True)
+        self.dupes_tree.column("status", width=95, anchor="center", stretch=False)
+        self.dupes_tree.column("size", width=105, anchor="e", stretch=False)
+        self.dupes_tree.column("modified", width=135, anchor="w", stretch=False)
+
+        dy = ttk.Scrollbar(wrap, orient="vertical", command=self.dupes_tree.yview, style="Hogs.Vertical.TScrollbar")
+        dx = ttk.Scrollbar(wrap, orient="horizontal", command=self.dupes_tree.xview, style="Hogs.Horizontal.TScrollbar")
+        self.dupes_tree.configure(yscrollcommand=dy.set, xscrollcommand=dx.set)
+        self.dupes_tree.grid(row=0, column=0, sticky="nsew")
+        dy.grid(row=0, column=1, sticky="ns")
+        dx.grid(row=1, column=0, sticky="ew")
+        wrap.rowconfigure(0, weight=1)
+        wrap.columnconfigure(0, weight=1)
+
+        self.dupes_tree.bind("<Double-1>", lambda e: self.toggle_selected_dupe_marks())
+        self.dupes_tree.bind("<space>", lambda e: self.toggle_selected_dupe_marks())
+
+        self.dupes_summary_var = tk.StringVar(value="Scan a folder to find exact SHA-256 duplicate file groups.")
+        tk.Label(self.tab_dupes, textvariable=self.dupes_summary_var, anchor="w", font=("Consolas", 9, "bold")).pack(
+            fill="x", padx=12, pady=(2, 8)
+        )
+
+    def stop_dupes_scan(self):
+        if self.dupe_cancel_event is not None:
+            self.dupe_cancel_event.set()
+            self.status_var.set("STOPPING DUPLICATE SCAN...")
+
+    def _render_dupes_tree(self):
+        for iid in self.dupes_tree.get_children(""):
+            self.dupes_tree.delete(iid)
+        self.dupe_iid_to_path.clear()
+
+        total_reclaimable = sum(g.reclaimable_bytes for g in self.dupe_groups)
+        marked_bytes = 0
+        for idx, grp in enumerate(self.dupe_groups, start=1):
+            gid = self.dupes_tree.insert(
+                "",
+                "end",
+                text=f"Group #{idx}  —  {len(grp.files)} identical copies  ({format_bytes(grp.reclaimable_bytes).strip()} reclaimable)",
+                values=(f"{len(grp.files)} files", format_bytes(grp.size_bytes).strip(), grp.sha256[:12]),
+                open=True,
+            )
+            for df in grp.files:
+                marked = df.path in self.dupe_marked_paths
+                if marked:
+                    marked_bytes += df.size_bytes
+                mod_str = datetime.fromtimestamp(df.mtime).strftime("%Y-%m-%d %H:%M") if df.mtime > 0 else "—"
+                cid = self.dupes_tree.insert(
+                    gid,
+                    "end",
+                    text=str(df.path),
+                    values=("[DELETE]" if marked else "[KEEP]", format_bytes(df.size_bytes).strip(), mod_str),
+                )
+                self.dupe_iid_to_path[cid] = df.path
+
+        self.dupes_summary_var.set(
+            f"GROUPS: {len(self.dupe_groups):,}  |  RECLAIMABLE: {format_bytes(total_reclaimable).strip()}  |  "
+            f"MARKED FOR REMOVAL: {len(self.dupe_marked_paths):,} file(s) ({format_bytes(marked_bytes).strip()})"
+        )
 
     def scan_dupes(self):
         root = Path(self.dupes_dir.get().strip())
         if not root.exists():
+            messagebox.showerror("DUPLICATE SCAN", f"Folder not found:\n{root}")
             return
-        self.dupes_list.delete(0, "end")
-        self.dupe_paths.clear()
-        self.status_var.set(f"PASS 1/2: GROUPING BY SIZE IN {root}...")
+        self._save_app_prefs()
+        if self.dupe_cancel_event is not None:
+            self.dupe_cancel_event.set()
+        cancel_ev = threading.Event()
+        self.dupe_cancel_event = cancel_ev
+        self.dupes_stop_btn.configure(state="normal")
+        self.dupe_groups = []
+        self.dupe_marked_paths.clear()
+        self._render_dupes_tree()
+        self.status_var.set(f"SCANNING DUPLICATES IN {root}...")
 
-        def worker():
-            by_size = defaultdict(list)
-            for r, _, files in os.walk(root):
-                for f in files:
-                    p = Path(r) / f
-                    try:
-                        sz = p.stat().st_size
-                        if sz > 0:
-                            by_size[sz].append(p)
-                    except Exception:
-                        pass
-
-            self.status_var.set("PASS 2/2: HASHING SIZE MATCHES (SHA-256)...")
-            by_hash = defaultdict(list)
-            for sz, paths in by_size.items():
-                if len(paths) < 2:
-                    continue
-                for p in paths:
-                    try:
-                        by_hash[(sz, sha256_file(p))].append(p)
-                    except Exception:
-                        pass
-
-            found = 0
-            for (sz, _), paths in by_hash.items():
-                if len(paths) > 1:
-                    for p in paths[1:]:  # Keep first copy, list extra duplicates
-                        self.dupe_paths.append(p)
-                        self.dupes_list.insert("end", f"{format_bytes(sz)}  |  {p}")
-                        found += 1
-            self.status_var.set(f"DUPLICATE SCAN COMPLETE: {found} EXTRA COPIES FOUND")
+        def finish(groups, cancelled):
+            self.dupe_cancel_event = None
+            self.dupes_stop_btn.configure(state="disabled")
+            self.dupe_groups = groups
+            self.dupe_marked_paths = select_duplicates_by_strategy(groups, "keep_newest")
+            self._render_dupes_tree()
+            total_copies = sum(len(g.files) - 1 for g in groups)
+            prefix = "DUPLICATE SCAN STOPPED" if cancelled else "DUPLICATE SCAN COMPLETE"
+            self.status_var.set(f"{prefix}: {len(groups):,} GROUP(S), {total_copies:,} EXTRA COPIES")
             self.beep(1100, 60)
 
-        threading.Thread(target=worker, daemon=True).start()
+        def worker():
+            groups = find_duplicate_groups(
+                root,
+                cancel_event=cancel_ev,
+                progress_cb=lambda msg: self.hogs_queue.put(lambda m=msg: self.status_var.set(m)),
+            )
+            self.hogs_queue.put(lambda g=groups, c=cancel_ev.is_set(): finish(g, c))
+
+        self._start_bg_worker(worker)
+
+    def apply_dupe_strategy(self, strategy: str):
+        if not self.dupe_groups:
+            return
+        self.dupe_marked_paths = select_duplicates_by_strategy(self.dupe_groups, strategy)
+        self._render_dupes_tree()
+        self.status_var.set(f"APPLIED DUPLICATE STRATEGY: {strategy.upper()} ({len(self.dupe_marked_paths)} marked)")
+
+    def clear_dupe_marks(self):
+        self.dupe_marked_paths.clear()
+        self._render_dupes_tree()
+
+    def toggle_selected_dupe_marks(self):
+        for iid in self.dupes_tree.selection():
+            p = self.dupe_iid_to_path.get(iid)
+            if p is None:
+                continue
+            if p in self.dupe_marked_paths:
+                self.dupe_marked_paths.remove(p)
+            else:
+                self.dupe_marked_paths.add(p)
+        self._render_dupes_tree()
 
     def delete_selected_dupes(self):
-        idxs = list(self.dupes_list.curselection())
-        if not idxs:
+        targets = sorted(self.dupe_marked_paths, key=lambda p: str(p))
+        if not targets:
+            # Allow deleting directly highlighted file rows if nothing explicitly marked
+            targets = [self.dupe_iid_to_path[i] for i in self.dupes_tree.selection() if i in self.dupe_iid_to_path]
+        if not targets:
             return
+        recycle = bool(self.use_recycle_bin.get()) and sys.platform == "win32"
         if self.dry_run.get():
-            self.status_var.set(f"[DRY RUN] WOULD DELETE {len(idxs)} DUPLICATE FILES")
+            verb = "RECYCLE" if recycle else "DELETE"
+            self.status_var.set(f"[DRY RUN] WOULD {verb} {len(targets)} DUPLICATE FILE(S)")
             return
-        if not messagebox.askyesno("CONFIRM DELETE", f"Permanently delete {len(idxs)} selected duplicate file(s)?"):
+        verb_prompt = "Move" if recycle else "Permanently delete"
+        suffix = " to the Recycle Bin?" if recycle else "?"
+        if not messagebox.askyesno("CONFIRM DUPLICATE REMOVAL", f"{verb_prompt} {len(targets)} marked duplicate file(s){suffix}"):
             return
-        deleted = 0
-        for idx in reversed(idxs):
-            p = self.dupe_paths[idx]
-            try:
-                p.unlink()
-                self.dupe_paths.pop(idx)
-                self.dupes_list.delete(idx)
-                deleted += 1
-            except Exception:
-                pass
-        self.status_var.set(f"DELETED {deleted} DUPLICATE FILE(S)")
-        self.beep(1100, 60)
 
-    # ---------- Tab 7: DRIVE HEALTH (CND BARS) ----------
+        def finish(rep):
+            deleted_set = set(rep.deleted)
+            self.dupe_marked_paths -= deleted_set
+            updated_groups: list[DuplicateGroup] = []
+            for grp in self.dupe_groups:
+                rem = [f for f in grp.files if f.path not in deleted_set]
+                if len(rem) > 1:
+                    updated_groups.append(DuplicateGroup(grp.size_bytes, grp.sha256, rem))
+            self.dupe_groups = updated_groups
+            self._render_dupes_tree()
+            verb_done = "RECYCLED" if rep.recycled else "DELETED"
+            self.status_var.set(f"{verb_done} {len(rep.deleted)} DUPLICATE FILE(S)")
+            self.beep(1100, 60)
+
+        def worker():
+            rep = delete_paths(targets, dry_run=False, use_recycle_bin=recycle)
+            self.hogs_queue.put(lambda r=rep: finish(r))
+
+        self._start_bg_worker(worker)
+
+    # ---------- Tab 7: DRIVE HEALTH (CND BARS & LOW-SPACE ALERTS) ----------
     def _build_health_tab(self):
-        top = tk.Frame(self.tab_health, padx=12, pady=10)
-        top.pack(fill="x")
-        tk.Label(top, text="PHYSICAL DRIVE CONDITION (S.M.A.R.T. / CND)", font=("Consolas", 11, "bold")).pack(side="left")
+        top = tk.Frame(self.tab_health)
+        top.pack(fill="x", padx=12, pady=10)
+        tk.Label(top, text="PHYSICAL DRIVE CONDITION (S.M.A.R.T. / CND & LOW-SPACE ALERTS)", font=("Consolas", 11, "bold")).pack(side="left")
         self._make_btn(top, "REFRESH CND", self.scan_health).pack(side="right", padx=4)
 
         self.health_log = tk.Text(self.tab_health, font=("Consolas", 10), bd=2, relief="sunken")
@@ -1463,9 +2193,28 @@ class DiskSpriteApp(tk.Tk):
 
     def scan_health(self):
         self.health_log.delete("1.0", "end")
+        drives = list_available_drives()
+        low_alerts = find_low_space_drives(drives, threshold_pct=10.0)
+        if low_alerts:
+            self.health_log.insert("end", "!! LOW DISK SPACE ALERTS (< 10% FREE):\n")
+            for root, free_pct, free_b, total_b in low_alerts:
+                self.health_log.insert(
+                    "end",
+                    f"   ! {root}  —  {free_pct:.1f}% FREE ({format_bytes(free_b).strip()} / {format_bytes(total_b).strip()})\n",
+                )
+            self.health_log.insert("end", f"{'=' * 66}\n\n")
+        else:
+            self.health_log.insert("end", ">> LOGICAL DRIVE SPACE: All drives above 10% free threshold.\n\n")
+
         self.health_log.insert("end", ">> QUERYING WINDOWS STORAGE RELIABILITY COUNTERS...\n\n")
 
+        def finish(lines_out):
+            self.health_log.insert("end", lines_out)
+
         def worker():
+            if sys.platform != "win32":
+                self.hogs_queue.put(lambda: finish("   (Windows PowerShell S.M.A.R.T. counters are available on Windows 11.)\n"))
+                return
             ps = (
                 "Get-PhysicalDisk | ForEach-Object { "
                 "$c = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue; "
@@ -1473,28 +2222,39 @@ class DiskSpriteApp(tk.Tk):
                 "SizeGB=[math]::Round($_.Size/1GB,1); Temp=$c.Temperature; Wear=$c.Wear } "
                 "} | ConvertTo-Json"
             )
-            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
             try:
+                res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
                 data = json.loads(res.stdout) if res.stdout.strip() else []
                 if isinstance(data, dict):
                     data = [data]
+                chunks = []
                 for d in data:
                     wear = d.get("Wear")
                     cnd = max(0, 100 - int(wear)) if isinstance(wear, (int, float)) else (100 if d.get("Health") == "Healthy" else 40)
                     bars = max(1, min(20, cnd // 5))
                     gauge = "█" * bars + "░" * (20 - bars)
-                    temp = f"{d['Temp']}°C" if d.get("Temp") is not None else "N/A"
-                    self.health_log.insert(
-                        "end",
+                    temp_val = d.get("Temp")
+                    temp = f"{temp_val}°C" if temp_val is not None else "N/A"
+                    alerts = []
+                    if d.get("Health") and d.get("Health") != "Healthy":
+                        alerts.append(f"HEALTH={d.get('Health')}")
+                    if isinstance(temp_val, (int, float)) and temp_val >= 55:
+                        alerts.append(f"HIGH TEMP ({temp_val}°C)")
+                    if cnd <= 50:
+                        alerts.append(f"LOW CND ({cnd}%)")
+                    alert_line = f"!! ALERT: {', '.join(alerts)}\n" if alerts else ""
+                    chunks.append(
                         f"DRIVE : {d.get('Name')} ({d.get('Media')}, {d.get('SizeGB')} GB)\n"
                         f"STATUS: {d.get('Health')}   |   TEMP: {temp}\n"
                         f"CND   : [{gauge}] {cnd}%\n"
-                        f"{'-' * 66}\n",
+                        f"{alert_line}{'-' * 66}\n"
                     )
+                out = "".join(chunks) if chunks else "No physical disk data returned.\n"
             except Exception as exc:
-                self.health_log.insert("end", f"!! UNABLE TO PARSE DRIVE DATA: {exc}\n{res.stderr}\n")
+                out = f"!! UNABLE TO PARSE DRIVE DATA: {exc}\n"
+            self.hogs_queue.put(lambda text=out: finish(text))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_bg_worker(worker)
 
     # ---------- Software Updates (Manual, Opt-in Auto-Check, Opt-in Auto-Install) ----------
     def _schedule_update_heartbeat(self):
@@ -1929,7 +2689,9 @@ class DiskSpriteApp(tk.Tk):
                        selectbackground=[("readonly", t["panel"])], selectforeground=[("readonly", t["fg"])])
         self.theme_menu.configure(font=("Jost", 10) if retro else ("Consolas", 9, "bold"))
         self.hogs_drive_combo.configure(font=("Courier Prime", 10) if retro else ("Consolas", 9, "bold"))
-        for combo in (self.theme_menu, self.hogs_drive_combo):
+        self.hogs_min_size_combo.configure(font=("Courier Prime", 9) if retro else ("Consolas", 9))
+        self.hogs_age_combo.configure(font=("Courier Prime", 9) if retro else ("Consolas", 9))
+        for combo in (self.theme_menu, self.hogs_drive_combo, self.hogs_min_size_combo, self.hogs_age_combo):
             popdown = self.tk.call("ttk::combobox::PopdownWindow", combo)
             self.tk.call(f"{popdown}.f.l", "configure", "-background", t["panel"], "-foreground", t["fg"],
                          "-selectbackground", t["dim"], "-selectforeground", t["accent"])
@@ -2023,16 +2785,18 @@ class DiskSpriteApp(tk.Tk):
         recolor(self, t["dim"] if retro else t["panel"])
         self.tab_strip.configure(bg=t["bg"])
         self.header.configure(bg=t["panel"], relief="flat" if retro else "ridge")
-        for w in (self.dry_chk, self.audio_chk, self.crt_chk):
+        for w in (self.recycle_chk, self.dry_chk, self.audio_chk, self.crt_chk):
             w.master.configure(bg=t["panel"])
             w.configure(bg=t["panel"], highlightbackground=t["panel"])
         self.crt_chk.configure(text="MOTION" if retro else "CRT")
         self.admin_widget.configure(bg=t["panel"], fg=t["warn"] if not is_admin() else t["fg"])
+        self.recovery_lbl.configure(fg=t["warn"])
         self.status_bar.configure(relief="flat" if retro else "sunken", bg=t["dim"] if retro else t["bg"])
         self._refresh_update_button()
         self._retheme_update_dialog()
         self._paint_tabs()
         self._draw_crt_banner()
+        self._draw_hogs_treemap()
 
 
 if __name__ == "__main__":
