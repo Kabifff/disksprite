@@ -3,4 +3,10 @@
     <cache-path
         name="disksprite_updates"
         path="updates/" />
+    <external-path
+        name="external_files"
+        path="." />
+    <root-path
+        name="storage_root"
+        path="." />
 </paths>
